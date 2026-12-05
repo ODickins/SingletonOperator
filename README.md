@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/singleton-operator-logo-dark.svg">
+    <img alt="Singleton Operator" src="docs/brand/singleton-operator-logo.svg" width="460">
+  </picture>
+</p>
+
 # Singleton Operator
 
 A Kubernetes operator that adds a `Singleton` workload kind. You declare that you want a single replica of something running, and Kubernetes takes care of it. It starts the pod, replaces it if it fails or is deleted, and makes sure there is never more than one copy running at the same moment.
@@ -62,6 +69,9 @@ The operator then force-deletes the pod (grace period 0, guarded by its UID) and
 
 > [!WARNING]
 > **Opting in means accepting that two copies may run at once.** A force delete removes the pod *object*; it does not stop the containers. A node that is only cut off from the network, not dead, may still be running the old copy while the new one starts elsewhere: two pods, and two writers to anything outside the cluster. This is by design in Kubernetes: nothing can confirm the state of a node it cannot reach. `timeoutSeconds` is a delay, not proof. Only opt in if your app can tolerate that, for example because its storage cannot be attached to two nodes at once, or because it guards against a second writer itself.
+
+> [!TIP]
+> **Add a second safeguard.** If you opt in, we recommend pairing it with something below the operator that can only ever let one copy run, for example storage that can only be attached to one node at a time. [HyperVolume](https://github.com/ODickins/HyperVolume) is one such option: its PersistentVolumeClaims can only be attached to one node, even during a network split, so a second copy started elsewhere cannot mount the data while the old one still holds it. The operator keeps the pod count at one; the storage makes sure only one running instance can actually write.
 
 Recovery does not fire when:
 
