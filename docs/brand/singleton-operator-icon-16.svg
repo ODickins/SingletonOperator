@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="78 38 124 124" width="16" height="16">
+<title>Singleton Operator</title>
+  <polygon points="140,46 187,73 187,127 140,154 93,127 93,73" fill="#1E3A5F" stroke="#1E3A5F" stroke-width="12" stroke-linejoin="round"/>
+  <polygon points="140,68 168,84 140,100 112,84" fill="#14B8A6"/>
+  <polygon points="112,84 140,100 140,132 112,116" fill="#FFFFFF"/>
+  <polygon points="140,100 168,84 168,116 140,132" fill="#9FB8D9"/>
+</svg>
