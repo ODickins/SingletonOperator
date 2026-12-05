@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>SingletonOperator</RootNamespace>
+    <AssemblyName>SingletonOperator</AssemblyName>
+  </PropertyGroup>
+
+  <!-- Native AOT: small image, ~instant start, low memory. -->
+  <PropertyGroup>
+    <PublishAot>true</PublishAot>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <StackTraceSupport>true</StackTraceSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <EventSourceSupport>false</EventSourceSupport>
+    <!-- KubernetesClient and KubeOps serialise with reflection-based System.Text.Json. -->
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+    <!--
+      IL2104/IL3053 are the per-assembly summaries for trim/AOT warnings inside third-party
+      packages (KubernetesClient, KubeOps.Operator, YamlDotNet). The types those packages
+      serialise by reflection are preserved by TrimmerRoots.xml; the e2e suite runs the AOT image.
+      Warnings in this repository's own code still fail the build.
+    -->
+    <NoWarn>$(NoWarn);IL2104;IL3053</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <TrimmerRootDescriptor Include="TrimmerRoots.xml" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="KubeOps.Operator" />
+    <PackageReference Include="prometheus-net" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Operator.Core\Operator.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Microsoft.Extensions.DependencyInjection" />
+    <Using Include="Microsoft.Extensions.Hosting" />
+    <Using Include="Microsoft.Extensions.Logging" />
+  </ItemGroup>
+</Project>

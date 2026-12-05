@@ -1,0 +1,118 @@
+# -- Number of operator replicas. One holds the leader Lease and reconciles; the others stand by.
+replicaCount: 2
+
+image:
+  # -- Operator image repository (required), e.g. ghcr.io/<owner>/singleton-operator.
+  repository: ""
+  # -- Image tag. Defaults to the chart appVersion.
+  tag: ""
+  # -- Optional image digest (sha256:...). Takes precedence over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+crds:
+  # -- Install and upgrade the Singleton CRD with the release. The CRD is annotated
+  # helm.sh/resource-policy=keep, so `helm uninstall` never deletes it (or any Singleton).
+  install: true
+
+serviceAccount:
+  # -- Create the operator ServiceAccount.
+  create: true
+  # -- Name of the ServiceAccount. Defaults to the release full name.
+  name: ""
+  annotations: {}
+
+rbac:
+  # -- Create the ClusterRole/Binding (generated from the controller's RBAC attributes) and the
+  # namespaced Role/Binding for the leader-election Lease. With false, you must grant both yourself
+  # (see files/clusterrole-rules.yaml and templates/rbac.yaml).
+  create: true
+  # -- Aggregate Singleton permissions into the built-in admin/edit/view ClusterRoles.
+  # Independent of rbac.create: these roles are for users, not for the operator.
+  aggregateToUserRoles: true
+
+# -- Spread replicas across nodes: "soft" (preferred) or "hard" (required; needs >= replicaCount nodes).
+podAntiAffinity: soft
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+admissionPolicy:
+  # -- Install ValidatingAdmissionPolicies that reject Singletons with restartPolicy other than Always,
+  # and pods labelled odickins.github.io/singleton that the operator did not create. Requires Kubernetes >= 1.30.
+  enabled: true
+
+# Node-loss recovery: what happens to a Singleton's pod when its node stops responding
+# (Ready=Unknown) or its Node object is deleted. Off: the pod stays until a human deletes the node
+# or force-deletes the pod, which keeps the at-most-one guarantee. On: after timeoutSeconds the
+# operator force-deletes the pod and starts a replacement on a healthy node, accepting that a node
+# that is only partitioned may still be running the old container. Each Singleton can override
+# both settings in spec.nodeLossRecovery; these are the defaults for Singletons that do not.
+nodeLossRecovery:
+  # -- Default for spec.nodeLossRecovery.enabled.
+  enabledByDefault: false
+  # -- Default for spec.nodeLossRecovery.timeoutSeconds: how long the node must have been lost.
+  timeoutSeconds: 300
+
+metrics:
+  # -- Port for /metrics, /healthz and /readyz.
+  port: 8080
+  service:
+    # -- Create a ClusterIP Service for the metrics port.
+    enabled: true
+  serviceMonitor:
+    # -- Create a Prometheus Operator ServiceMonitor (requires the monitoring.coreos.com CRDs).
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
+# -- Minimum log level: Trace, Debug, Information, Warning, Error.
+logLevel: Information
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 48Mi
+  limits:
+    cpu: 500m
+    memory: 192Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1654
+  runAsGroup: 1654
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: ["ALL"]
+
+livenessProbe:
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+
+readinessProbe:
+  initialDelaySeconds: 1
+  periodSeconds: 5
+  timeoutSeconds: 2
+  failureThreshold: 3
+
+priorityClassName: ""
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+# -- Extra affinity rules. podAntiAffinity above is added unless this sets its own podAntiAffinity.
+affinity: {}

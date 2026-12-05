@@ -1,0 +1,72 @@
+# Publishes the operator image and the Helm chart to GHCR when a v* tag is pushed.
+# Image: ghcr.io/<owner>/singleton-operator:<version> (SBOM + provenance, cosign keyless signature)
+# Chart: oci://ghcr.io/<owner>/charts/singleton-operator:<version>
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write # cosign keyless signing
+  attestations: write
+
+jobs:
+  ci:
+    # Build, unit tests, CRD drift check, chart lint and e2e must pass before anything is published.
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version from tag
+        id: v
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          $owner = '${{ github.repository_owner }}'.ToLowerInvariant()
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "image=ghcr.io/$owner/singleton-operator" >> $env:GITHUB_OUTPUT
+          "charts=oci://ghcr.io/$owner/charts" >> $env:GITHUB_OUTPUT
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.v.outputs.image }}:${{ steps.v.outputs.version }}
+          provenance: mode=max
+          sbom: true
+
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign image
+        run: cosign sign --yes "${{ steps.v.outputs.image }}@${{ steps.build.outputs.digest }}"
+
+      - uses: azure/setup-helm@v4
+      - name: Package and push chart
+        shell: pwsh
+        run: |
+          $chart = 'charts/singleton-operator'
+          (Get-Content "$chart/Chart.yaml") `
+            -replace '^version: .*', "version: ${{ steps.v.outputs.version }}" `
+            -replace '^appVersion: .*', 'appVersion: "${{ steps.v.outputs.version }}"' |
+            Set-Content "$chart/Chart.yaml"
+          (Get-Content "$chart/values.yaml") `
+            -replace '^  repository: ""', '  repository: ${{ steps.v.outputs.image }}' |
+            Set-Content "$chart/values.yaml"
+          helm package $chart --destination dist
+          helm registry login ghcr.io -u '${{ github.actor }}' -p '${{ secrets.GITHUB_TOKEN }}'
+          helm push "dist/singleton-operator-${{ steps.v.outputs.version }}.tgz" '${{ steps.v.outputs.charts }}'

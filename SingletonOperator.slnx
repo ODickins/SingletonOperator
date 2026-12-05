@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Operator.Core/Operator.Core.csproj" />
+    <Project Path="src/Operator/Operator.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Operator.Core.Tests/Operator.Core.Tests.csproj" />
+  </Folder>
+  <Folder Name="/build/">
+    <Project Path="build/CrdGen/CrdGen.csproj" />
+  </Folder>
+</Solution>

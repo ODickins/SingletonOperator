@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageVersion Include="KubeOps.Operator" Version="15.0.0" />
+    <PackageVersion Include="KubeOps.Abstractions" Version="15.0.0" />
+    <PackageVersion Include="KubeOps.Transpiler" Version="15.0.0" />
+    <PackageVersion Include="KubernetesClient" Version="21.0.41" />
+    <PackageVersion Include="prometheus-net" Version="8.2.1" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
+    <!-- FluentAssertions 8+ requires a commercial licence; 7.x is Apache-2.0. -->
+    <PackageVersion Include="FluentAssertions" Version="7.2.0" />
+    <PackageVersion Include="xunit.v3" Version="4.0.4" />
+  </ItemGroup>
+</Project>

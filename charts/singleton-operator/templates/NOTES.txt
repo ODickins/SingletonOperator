@@ -1,0 +1,30 @@
+singleton-operator {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+
+  kubectl -n {{ .Release.Namespace }} get deploy,pods -l app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl -n {{ .Release.Namespace }} get lease {{ include "singleton-operator.fullname" . }}-leader -o jsonpath='{.spec.holderIdentity}'
+
+Create a Singleton (short name: sgl):
+
+  kubectl apply -f examples/uptime-kuma.yaml
+  kubectl get sgl -A
+
+{{- if .Values.crds.install }}
+
+The Singleton CRD carries helm.sh/resource-policy=keep: `helm uninstall` leaves the CRD and every
+Singleton (and their pods and claims) in place. Delete the CRD by hand only if you mean to delete
+all Singletons:  kubectl delete crd singletons.odickins.github.io
+{{- else }}
+
+crds.install=false: the Singleton CRD must be installed separately.
+{{- end }}
+{{- if not .Values.admissionPolicy.enabled }}
+
+admissionPolicy.enabled=false: Singletons with restartPolicy != Always and hand-made pods labelled
+odickins.github.io/singleton are not rejected at admission.
+{{- end }}
+{{- if .Values.nodeLossRecovery.enabledByDefault }}
+
+nodeLossRecovery.enabledByDefault=true: when a node stops responding for {{ .Values.nodeLossRecovery.timeoutSeconds }}s, Singleton
+pods on it are force-deleted and recreated elsewhere (unless a Singleton sets
+spec.nodeLossRecovery.enabled=false). A partitioned node may briefly still run the old container.
+{{- end }}
