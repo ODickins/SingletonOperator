@@ -48,16 +48,21 @@ admissionPolicy:
   enabled: true
 
 # Node-loss recovery: what happens to a Singleton's pod when its node stops responding
-# (Ready=Unknown) or its Node object is deleted. Off: the pod stays until a human deletes the node
-# or force-deletes the pod, which keeps the at-most-one guarantee. On: after timeoutSeconds the
-# operator force-deletes the pod and starts a replacement on a healthy node, accepting that a node
-# that is only partitioned may still be running the old container. Each Singleton can override
-# both settings in spec.nodeLossRecovery; these are the defaults for Singletons that do not.
+# (Ready=Unknown). Off: the pod stays until a human deletes the node or force-deletes the pod, which
+# keeps the at-most-one guarantee. On: once the pod's node.kubernetes.io/unreachable toleration
+# runs out (300s by default), Kubernetes evicts it, setting its deletionTimestamp (now plus the
+# grace period). With no kubelet to confirm, the pod then stays Terminating; once the deletion
+# deadline plus timeoutSeconds has passed, the operator force-deletes it and starts a replacement
+# on a healthy node. The timeout is a delay, not proof: a node that is only partitioned may still
+# be running the old container. A pod that tolerates unreachable indefinitely is never evicted, and
+# recovery waits while Kubernetes pauses evictions (large or total zone outages). A deleted Node
+# object is left to Kubernetes' pod garbage collector. Each Singleton can override both settings
+# in spec.nodeLossRecovery; these are the defaults for Singletons that do not.
 nodeLossRecovery:
   # -- Default for spec.nodeLossRecovery.enabled.
   enabledByDefault: false
-  # -- Default for spec.nodeLossRecovery.timeoutSeconds: how long the node must have been lost.
-  timeoutSeconds: 300
+  # -- Default for spec.nodeLossRecovery.timeoutSeconds: seconds after the evicted pod's deletionTimestamp before it is force-deleted.
+  timeoutSeconds: 60
 
 metrics:
   # -- Port for /metrics, /healthz and /readyz.

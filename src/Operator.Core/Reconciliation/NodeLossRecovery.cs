@@ -4,12 +4,12 @@ using SingletonOperator.Core.Entities;
 namespace SingletonOperator.Core.Reconciliation;
 
 /// <summary>Effective node-loss recovery settings for one Singleton.</summary>
-/// <param name="Enabled">Force-delete the pod of a lost node.</param>
-/// <param name="Timeout">How long the node must have been lost first.</param>
+/// <param name="Enabled">Force-delete the evicted pod of a lost node.</param>
+/// <param name="Timeout">How long after the pod's deletionTimestamp (and at least after its creation) to wait before force-deleting it.</param>
 public sealed record NodeLossRecoveryPolicy(bool Enabled, TimeSpan Timeout)
 {
-    /// <summary>The chart's defaults: off, five minutes (the same as Kubernetes' default eviction toleration).</summary>
-    public static readonly NodeLossRecoveryPolicy Default = new(false, TimeSpan.FromMinutes(5));
+    /// <summary>The chart's defaults: off, and a 60-second margin after the pod's deletion deadline.</summary>
+    public static readonly NodeLossRecoveryPolicy Default = new(false, TimeSpan.FromSeconds(60));
 
     public const string EnabledVariable = "NODE_LOSS_RECOVERY_ENABLED";
     public const string TimeoutVariable = "NODE_LOSS_RECOVERY_TIMEOUT_SECONDS";

@@ -257,8 +257,12 @@ public static class StatusCalculator
         {
             Wait { Reason: WaitReason.NodeLost } => new Cond(false, "NodeLost",
                 $"Node {node} is not responding, so nothing can confirm the pod stopped; no replacement is started. Delete the Node object, force-delete the pod, or enable spec.nodeLossRecovery."),
+            Wait { Reason: WaitReason.NodeLostAwaitingEviction } => new Cond(false, "NodeLost",
+                $"Node {node} is not responding; waiting for Kubernetes to evict the pod, then it will be force-deleted and recreated elsewhere."),
+            Wait { Reason: WaitReason.NodeLostNeverEvicted } => new Cond(false, "NodeLost",
+                $"Node {node} is not responding, but the pod tolerates node.kubernetes.io/unreachable indefinitely, so Kubernetes will never evict it and it will not be recovered."),
             Wait { Reason: WaitReason.NodeLostRecoveryPending } => new Cond(false, "NodeLost",
-                $"Node {node} is not responding; the pod will be force-deleted and recreated elsewhere once the node-loss recovery timeout has passed."),
+                $"Node {node} is not responding and the pod has been evicted; it will be force-deleted and recreated elsewhere once its deletion deadline plus the node-loss recovery timeout has passed."),
             ForceDeletePod f => new Cond(false, "NodeLost",
                 $"Node {f.NodeName} is not responding; the pod was force-deleted and is being recreated elsewhere."),
             Wait => null,

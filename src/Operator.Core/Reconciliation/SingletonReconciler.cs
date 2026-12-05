@@ -129,8 +129,8 @@ public static class SingletonReconciler
     /// <param name="pod">Observed pod.</param>
     /// <param name="claims">Observed claims, one per spec.volumeClaimTemplates entry.</param>
     /// <param name="node">Observed node of the pod.</param>
-    /// <param name="recovery">Operator-wide node-loss recovery defaults.</param>
-    /// <param name="now">Current time (UTC); the restart back-off and node-loss timeout depend on it.</param>
+    /// <param name="recovery">Operator-wide node-loss recovery defaults: a pod evicted from a lost node is force-deleted once its deletionTimestamp plus the timeout has passed.</param>
+    /// <param name="now">Current time (UTC); the restart back-off and the node-loss deadline depend on it.</param>
     public static ReconcileAction Decide(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, NodeState node, NodeLossRecoveryPolicy recovery, DateTime now) =>
         Decide(singleton, pod, claims, [], node, recovery, now);
 
@@ -205,8 +205,11 @@ public static class SingletonReconciler
 
     /// <summary>
     /// What to do about our pod on a lost node, if anything. Without recovery: report and wait for a
-    /// human (rule 3). With recovery: wait out the timeout, then force-delete the pod (UID-guarded) so
-    /// the normal path recreates it on a healthy node.
+    /// human (rule 3). With recovery: wait for Kubernetes to evict the pod (its
+    /// node.kubernetes.io/unreachable toleration runs out), then for its deletion deadline
+    /// (deletionTimestamp, which includes the grace period) plus the timeout, then force-delete it
+    /// (UID-guarded) so the normal path recreates it on a healthy node. The timeout is a delay, not
+    /// proof the containers stopped: a partitioned kubelet never sees the deletion.
     /// </summary>
     private static ReconcileAction? NodeStep(V1Singleton singleton, PodState pod, NodeState node, NodeLossRecoveryPolicy policy, DateTime now)
     {
@@ -244,20 +247,50 @@ public static class SingletonReconciler
             return Step(new Wait(WaitReason.PodTerminating, RequeueTerminating));
         }
 
-        // The timeout runs from the later of the loss and the pod's creation: a pod bound to the
-        // node after it was lost (e.g. a template that pins spec.nodeName) still gets the full
-        // timeout, so a pinned pod is not created and force-deleted in a tight loop.
-        var created = target.Metadata.CreationTimestamp;
-        var from = created is { } c && c > since ? c : since;
-        var lostFor = now - from;
-        if (lostFor >= policy.Timeout)
+        // Not evicted yet: wait for Kubernetes. A drifted pod waits too: a graceful delete of our
+        // own would set a deletion deadline without the eviction wait, so a short kubelet blip plus
+        // a spec change would end in a force-delete. The replacement uses the current spec anyway.
+        if (target.Metadata.DeletionTimestamp is not { } deletion)
+        {
+            return Step(NeverEvictedWhenUnreachable(target)
+                ? new Wait(WaitReason.NodeLostNeverEvicted, RequeueBlocked)
+                : new Wait(WaitReason.NodeLostAwaitingEviction, RequeueBlocked));
+        }
+
+        // deletionTimestamp comes from the API server's clock, now from ours; the timeout absorbs
+        // the skew. The creation floor keeps a pod pinned to the lost node (tolerationSeconds: 0,
+        // timeoutSeconds: 0) from being created and force-deleted in a tight loop: a force-delete
+        // does not count towards the restart back-off.
+        var deadline = deletion + policy.Timeout;
+        if (target.Metadata.CreationTimestamp is { } created && created + policy.Timeout > deadline)
+        {
+            deadline = created + policy.Timeout;
+        }
+
+        if (now >= deadline)
         {
             return Step(new ForceDeletePod(target, lost.NodeName, since));
         }
 
-        var remaining = policy.Timeout - lostFor;
+        var remaining = deadline - now;
         return Step(new Wait(WaitReason.NodeLostRecoveryPending, remaining < RequeueBlocked ? remaining : RequeueBlocked));
     }
+
+    /// <summary>
+    /// True when the pod tolerates node.kubernetes.io/unreachable (NoExecute) without a time
+    /// limit, so Kubernetes never evicts it from a lost node. A key-less Exists toleration matches
+    /// every taint; Equal (the default operator) matches only the taint's empty value.
+    /// </summary>
+    public static bool NeverEvictedWhenUnreachable(V1Pod pod) =>
+        pod.Spec?.Tolerations?.Any(t =>
+            t.TolerationSeconds is null
+            && (string.IsNullOrEmpty(t.Effect) || t.Effect == "NoExecute")
+            && (string.IsNullOrEmpty(t.Key)
+                ? t.OperatorProperty == "Exists"
+                : t.Key == UnreachableTaint
+                    && (t.OperatorProperty == "Exists" || (t.OperatorProperty is null or "" or "Equal" && string.IsNullOrEmpty(t.Value))))) == true;
+
+    private const string UnreachableTaint = "node.kubernetes.io/unreachable";
 
     /// <summary>True when two claim templates resolve to the same claim name.</summary>
     public static bool HasDuplicateClaimNames(V1Singleton singleton)

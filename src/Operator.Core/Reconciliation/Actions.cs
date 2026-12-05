@@ -46,7 +46,13 @@ public enum WaitReason
     /// <summary>The pod's node is lost and node-loss recovery is off: a human has to act.</summary>
     NodeLost,
 
-    /// <summary>The pod's node is lost; the pod is force-deleted once the recovery timeout passes.</summary>
+    /// <summary>The pod's node is lost and recovery is on; waiting for Kubernetes to evict the pod.</summary>
+    NodeLostAwaitingEviction,
+
+    /// <summary>The pod's node is lost, but the pod tolerates node.kubernetes.io/unreachable indefinitely: it is never evicted, so never recovered.</summary>
+    NodeLostNeverEvicted,
+
+    /// <summary>The pod was evicted from a lost node; it is force-deleted once its deletion deadline plus the recovery timeout passes.</summary>
     NodeLostRecoveryPending,
 
     /// <summary>Two claim templates resolve to the same claim name; nothing is created until the spec is fixed.</summary>

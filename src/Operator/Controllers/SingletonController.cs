@@ -219,7 +219,7 @@ public sealed partial class SingletonController(
                 case ForceDeletePod f:
                     await ForceDeletePodAsync(f.Pod, ct);
                     await PublishAsync(singleton, "NodeLost",
-                        $"Node {f.NodeName} not responding since {f.LostSince.ToString("u", CultureInfo.InvariantCulture)}; force-deleted pod {f.Pod.Name()} (nodeLossRecovery) so it is recreated on another node",
+                        $"Node {f.NodeName} not responding since {f.LostSince.ToString("u", CultureInfo.InvariantCulture)}; pod {f.Pod.Name()} was evicted and its deletion deadline {f.Pod.Metadata.DeletionTimestamp?.ToString("u", CultureInfo.InvariantCulture)} plus the timeout has passed, so it was force-deleted (nodeLossRecovery) and is recreated on another node",
                         EventType.Warning, ct);
                     return new Applied();
 
@@ -257,9 +257,10 @@ public sealed partial class SingletonController(
 
     private async Task ForceDeletePodAsync(V1Pod pod, CancellationToken ct)
     {
-        // Only reached when the Singleton opted into node-loss recovery and the node has been lost
-        // for the timeout. Grace period 0 removes the object without waiting for the (unreachable)
-        // kubelet; the UID precondition still guarantees only this exact pod is removed.
+        // Only reached when the Singleton opted into node-loss recovery, the node is lost, the pod was
+        // evicted, and the deletion deadline plus the timeout has passed. Grace period 0 removes the
+        // object without waiting for the (unreachable) kubelet; the UID precondition still
+        // guarantees only this exact pod is removed.
         await client.ApiClient.CoreV1.DeleteNamespacedPodAsync(
             pod.Name(),
             pod.Namespace(),

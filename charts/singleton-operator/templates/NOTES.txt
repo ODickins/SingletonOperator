@@ -24,7 +24,8 @@ odickins.github.io/singleton are not rejected at admission.
 {{- end }}
 {{- if .Values.nodeLossRecovery.enabledByDefault }}
 
-nodeLossRecovery.enabledByDefault=true: when a node stops responding for {{ .Values.nodeLossRecovery.timeoutSeconds }}s, Singleton
-pods on it are force-deleted and recreated elsewhere (unless a Singleton sets
-spec.nodeLossRecovery.enabled=false). A partitioned node may briefly still run the old container.
+nodeLossRecovery.enabledByDefault=true: when a node stops responding and Kubernetes evicts a
+Singleton pod on it, the pod is force-deleted {{ .Values.nodeLossRecovery.timeoutSeconds }}s after its deletion deadline and recreated
+elsewhere (unless a Singleton sets spec.nodeLossRecovery.enabled=false). A partitioned node may
+briefly still run the old container.
 {{- end }}

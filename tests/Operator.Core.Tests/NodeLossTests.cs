@@ -11,7 +11,16 @@ public sealed class NodeLossTests
 {
     private const string NodeName = "worker-1";
     private static readonly NodeLossRecoveryPolicy Off = NodeLossRecoveryPolicy.Default;
-    private static readonly NodeLossRecoveryPolicy On = new(true, TimeSpan.FromMinutes(5));
+    private static readonly NodeLossRecoveryPolicy On = new(true, TimeSpan.FromSeconds(60));
+
+    /// <summary>Our pod on the lost node, evicted: deletionTimestamp <paramref name="deletedAgo"/> before Now (negative: still in its grace period).</summary>
+    private static V1Pod Evicted(V1Singleton s, TimeSpan deletedAgo, TimeSpan? createdAgo = null)
+    {
+        var pod = PodOn(s);
+        pod.Metadata.DeletionTimestamp = Now - deletedAgo;
+        pod.Metadata.CreationTimestamp = createdAgo is { } c ? Now - c : null;
+        return pod;
+    }
 
     private static V1Pod PodOn(V1Singleton s, string node = NodeName, bool ready = false)
     {
@@ -74,38 +83,112 @@ public sealed class NodeLossTests
             .Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost" && c.Message!.Contains(NodeName));
     }
 
+    [Theory]
+    [InlineData("running")]
+    [InlineData("drifted")]
+    public void With_recovery_a_pod_that_was_not_evicted_waits_for_kubernetes(string state)
+    {
+        // However long the node has been lost: the eviction (its toleration) is Kubernetes' call,
+        // and a drifted pod gets no graceful delete of ours that would skip that wait.
+        var s = Singleton();
+        var raw = PodOn(s);
+        PodState pod = state == "running" ? new PodRunning(raw) : new PodDrifted(raw, "old", "new");
+
+        var action = Decide(s, pod, LostFor(TimeSpan.FromDays(1)), On);
+
+        action.Value.Should().Be(new Wait(WaitReason.NodeLostAwaitingEviction, SingletonReconciler.RequeueBlocked));
+        Compute(s, pod, NoStorage, action, Now).Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
+            && c.Message == $"Node {NodeName} is not responding; waiting for Kubernetes to evict the pod, then it will be force-deleted and recreated elsewhere.");
+    }
+
     [Fact]
-    public void With_recovery_the_pod_waits_out_the_timeout()
+    public void An_evicted_pod_waits_for_its_deletion_deadline_plus_the_timeout()
     {
         var s = Singleton();
 
-        Decide(s, new PodRunning(PodOn(s)), LostFor(TimeSpan.FromMinutes(4.5)), On).Value
-            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(30)));
-        Decide(s, new PodRunning(PodOn(s)), LostFor(TimeSpan.FromMinutes(4)).With(TimeSpan.FromSeconds(50)), On).Value
-            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(10)));
+        Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromSeconds(10))), LostFor(TimeSpan.FromDays(1)), On).Value
+            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, SingletonReconciler.RequeueBlocked));
+
+        var pod = new PodTerminating(Evicted(s, TimeSpan.FromSeconds(50)));
+        var action = Decide(s, pod, LostFor(TimeSpan.FromDays(1)), On);
+
+        action.Value.Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(10)));
+        Compute(s, pod, NoStorage, action, Now).Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
+            && c.Message == $"Node {NodeName} is not responding and the pod has been evicted; it will be force-deleted and recreated elsewhere once its deletion deadline plus the node-loss recovery timeout has passed.");
+    }
+
+    [Fact]
+    public void A_pod_still_in_its_grace_period_is_not_force_deleted()
+    {
+        var s = Singleton();
+
+        Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromSeconds(-20))), LostFor(TimeSpan.FromDays(1)), On).Value
+            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, SingletonReconciler.RequeueBlocked));
+        Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromSeconds(-20))), LostFor(TimeSpan.FromDays(1)), new NodeLossRecoveryPolicy(true, TimeSpan.Zero)).Value
+            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(20)));
+    }
+
+    [Fact]
+    public void An_evicted_pod_is_force_deleted_once_the_deadline_has_passed()
+    {
+        var s = Singleton();
+        var raw = Evicted(s, TimeSpan.FromSeconds(60));
+        var pod = new PodTerminating(raw);
+
+        var action = Decide(s, pod, LostFor(TimeSpan.FromMinutes(7)), On);
+
+        action.Value.Should().BeOfType<ForceDeletePod>().Which.Should().Be(new ForceDeletePod(raw, NodeName, Now.AddMinutes(-7)));
+        var status = Compute(s, pod, NoStorage, action, Now);
+        status.Phase.Should().Be(Phases.Restarting);
+        status.Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
+            && c.Message == $"Node {NodeName} is not responding; the pod was force-deleted and is being recreated elsewhere.");
+    }
+
+    [Fact]
+    public void A_recently_created_pod_waits_for_the_timeout_from_its_creation()
+    {
+        // e.g. pinned to the lost node with tolerationSeconds: 0: no create/force-delete loop.
+        var s = Singleton();
+
+        Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromMinutes(5), createdAgo: TimeSpan.FromSeconds(45))), LostFor(TimeSpan.FromHours(1)), On).Value
+            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(15)));
+        Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromMinutes(5), createdAgo: TimeSpan.FromSeconds(60))), LostFor(TimeSpan.FromHours(1)), On).Value
+            .Should().BeOfType<ForceDeletePod>();
     }
 
     [Theory]
-    [InlineData("running")]
-    [InlineData("terminating")]
-    [InlineData("drifted")]
-    public void With_recovery_the_pod_is_force_deleted_after_the_timeout(string state)
+    [InlineData("node.kubernetes.io/unreachable", "Exists", null, "NoExecute", null, true)]
+    [InlineData("node.kubernetes.io/unreachable", null, null, null, null, true)]
+    [InlineData("node.kubernetes.io/unreachable", "Equal", "", "", null, true)]
+    [InlineData(null, "Exists", null, null, null, true)]
+    [InlineData("", "Exists", null, "NoExecute", null, true)]
+    [InlineData("node.kubernetes.io/unreachable", "Exists", null, "NoExecute", 300L, false)]
+    [InlineData("node.kubernetes.io/unreachable", "Equal", "x", "NoExecute", null, false)]
+    [InlineData("node.kubernetes.io/unreachable", "Exists", null, "NoSchedule", null, false)]
+    [InlineData("node.kubernetes.io/not-ready", "Exists", null, "NoExecute", null, false)]
+    public void Tolerations_that_keep_the_pod_on_an_unreachable_node(string? key, string? op, string? value, string? effect, long? seconds, bool never)
+    {
+        var s = Singleton();
+        var pod = PodOn(s);
+        pod.Spec.Tolerations = [new V1Toleration { Key = key, OperatorProperty = op, Value = value, Effect = effect, TolerationSeconds = seconds }];
+
+        SingletonReconciler.NeverEvictedWhenUnreachable(pod).Should().Be(never);
+        Decide(s, new PodRunning(pod), LostFor(TimeSpan.FromDays(1)), On).Value.Should().Be(
+            new Wait(never ? WaitReason.NodeLostNeverEvicted : WaitReason.NodeLostAwaitingEviction, SingletonReconciler.RequeueBlocked));
+    }
+
+    [Fact]
+    public void A_pod_that_is_never_evicted_says_so()
     {
         var s = Singleton();
         var raw = PodOn(s);
-        PodState pod = state switch
-        {
-            "running" => new PodRunning(raw),
-            "terminating" => new PodTerminating(Terminating(raw)),
-            _ => new PodDrifted(raw, "old", "new"),
-        };
+        raw.Spec.Tolerations = [new V1Toleration { OperatorProperty = "Exists" }];
+        var pod = new PodRunning(raw);
 
-        var action = Decide(s, pod, LostFor(TimeSpan.FromMinutes(5)), On);
+        var action = Decide(s, pod, LostFor(TimeSpan.FromMinutes(1)), On);
 
-        action.Value.Should().BeOfType<ForceDeletePod>().Which.Should().Be(new ForceDeletePod(raw, NodeName, Now.AddMinutes(-5)));
-        var status = Compute(s, pod, NoStorage, action, Now);
-        status.Phase.Should().Be(Phases.Restarting);
-        status.Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost");
+        Compute(s, pod, NoStorage, action, Now).Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
+            && c.Message == $"Node {NodeName} is not responding, but the pod tolerates node.kubernetes.io/unreachable indefinitely, so Kubernetes will never evict it and it will not be recovered.");
     }
 
     [Fact]
@@ -118,38 +201,25 @@ public sealed class NodeLossTests
     }
 
     [Fact]
-    public void A_pod_bound_after_the_loss_gets_the_full_timeout_from_its_creation()
-    {
-        // e.g. spec.template.spec.nodeName pins the lost node: no create/force-delete loop.
-        var s = Singleton();
-        var pod = PodOn(s);
-        pod.Metadata.CreationTimestamp = Now.AddSeconds(-10);
-
-        Decide(s, new PodRunning(pod), LostFor(TimeSpan.FromHours(1)), On).Value
-            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(30)));
-
-        pod.Metadata.CreationTimestamp = Now.AddMinutes(-5);
-        Decide(s, new PodRunning(pod), LostFor(TimeSpan.FromHours(1)), On).Value.Should().BeOfType<ForceDeletePod>();
-    }
-
-    [Fact]
     public void The_singleton_setting_overrides_the_operator_default()
     {
         var optedIn = Singleton(x => x.Spec.NodeLossRecovery = new V1SingletonNodeLossRecovery { Enabled = true, TimeoutSeconds = 30 });
         var optedOut = Singleton(x => x.Spec.NodeLossRecovery = new V1SingletonNodeLossRecovery { Enabled = false });
 
-        Decide(optedIn, new PodRunning(PodOn(optedIn)), LostFor(TimeSpan.FromSeconds(30)), Off).Value.Should().BeOfType<ForceDeletePod>();
-        Decide(optedOut, new PodRunning(PodOn(optedOut)), LostFor(TimeSpan.FromDays(1)), On).Value
+        Decide(optedIn, new PodTerminating(Evicted(optedIn, TimeSpan.FromSeconds(30))), LostFor(TimeSpan.FromMinutes(6)), Off).Value.Should().BeOfType<ForceDeletePod>();
+        Decide(optedIn, new PodTerminating(Evicted(optedIn, TimeSpan.FromSeconds(29))), LostFor(TimeSpan.FromMinutes(6)), Off).Value
+            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(1)));
+        Decide(optedOut, new PodTerminating(Evicted(optedOut, TimeSpan.FromDays(1))), LostFor(TimeSpan.FromDays(1)), On).Value
             .Should().Be(new Wait(WaitReason.NodeLost, SingletonReconciler.RequeueBlocked));
     }
 
     [Fact]
     public void Unset_fields_fall_back_to_the_operator_default_individually()
     {
-        var timeoutOnly = Singleton(x => x.Spec.NodeLossRecovery = new V1SingletonNodeLossRecovery { TimeoutSeconds = 60 });
+        var timeoutOnly = Singleton(x => x.Spec.NodeLossRecovery = new V1SingletonNodeLossRecovery { TimeoutSeconds = 120 });
 
-        On.For(timeoutOnly).Should().Be(new NodeLossRecoveryPolicy(true, TimeSpan.FromSeconds(60)));
-        Off.For(timeoutOnly).Should().Be(new NodeLossRecoveryPolicy(false, TimeSpan.FromSeconds(60)));
+        On.For(timeoutOnly).Should().Be(new NodeLossRecoveryPolicy(true, TimeSpan.FromSeconds(120)));
+        Off.For(timeoutOnly).Should().Be(new NodeLossRecoveryPolicy(false, TimeSpan.FromSeconds(120)));
         On.For(Singleton()).Should().Be(On);
     }
 
@@ -196,9 +266,10 @@ public sealed class NodeLossTests
     public void Force_delete_does_not_count_as_a_pod_failure()
     {
         var s = Singleton(x => x.Status = new() { PodName = Name, ConsecutiveFailures = 2 });
-        var pod = new PodRunning(PodOn(s));
+        var pod = new PodTerminating(Evicted(s, TimeSpan.FromMinutes(5)));
         var action = Decide(s, pod, LostFor(TimeSpan.FromMinutes(10)), On);
 
+        action.Value.Should().BeOfType<ForceDeletePod>();
         Compute(s, pod, NoStorage, action, Now).ConsecutiveFailures.Should().Be(2);
     }
 
@@ -213,6 +284,7 @@ public sealed class NodeLossTests
 
         NodeLossRecoveryPolicy.FromEnvironment(k => env.GetValueOrDefault(k)).Should().Be(new NodeLossRecoveryPolicy(true, TimeSpan.FromSeconds(90)));
         NodeLossRecoveryPolicy.FromEnvironment(_ => null).Should().Be(NodeLossRecoveryPolicy.Default);
+        NodeLossRecoveryPolicy.Default.Should().Be(new NodeLossRecoveryPolicy(false, TimeSpan.FromSeconds(60)));
     }
 
     [Theory]
@@ -225,10 +297,4 @@ public sealed class NodeLossTests
 
         act.Should().Throw<FormatException>().WithMessage($"*{variable}*");
     }
-}
-
-internal static class NodeLostExtensions
-{
-    /// <summary>Move the loss time earlier by <paramref name="by"/> (lost for longer).</summary>
-    public static NodeLost With(this NodeLost lost, TimeSpan by) => lost with { Since = lost.Since!.Value - by };
 }

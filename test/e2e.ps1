@@ -610,8 +610,10 @@ spec:
             requests: { cpu: 5m, memory: 8Mi }
             limits: { memory: 32Mi }
 "@
-        # roamer opts in and only prefers the target node; anchor uses the chart default (off) and
-        # can only run there, so it shows that nothing is force-deleted without opting in.
+        # roamer opts in and only prefers the target node; short not-ready/unreachable tolerations
+        # make Kubernetes evict it within seconds instead of the default 300 s. anchor uses the chart
+        # default (off) and the default tolerations, and can only run there, so it shows that
+        # nothing is force-deleted without opting in.
         Apply @"
 apiVersion: odickins.github.io/v1
 kind: Singleton
@@ -630,6 +632,9 @@ spec:
             - weight: 100
               preference:
                 matchExpressions: [{ key: kubernetes.io/hostname, operator: In, values: ["$target"] }]
+      tolerations:
+        - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 5 }
+        - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 5 }
 $podSpec
 ---
 apiVersion: odickins.github.io/v1
@@ -658,8 +663,16 @@ $podSpec
                 $pods.Count -eq 1 -and $pods[0].metadata.uid -ne $roamer.metadata.uid -and
                     $pods[0].spec.nodeName -and $pods[0].spec.nodeName -ne $target -and $pods[0].status.phase -eq 'Running'
             }
-            $events = kc get events -n $TestNs --field-selector 'involvedObject.kind=Singleton,involvedObject.name=roamer,reason=NodeLost' -o name
-            Assert-True ([bool]$events) 'no NodeLost event for roamer'
+            $events = @((Get-Json @('get', 'events', '-n', $TestNs, '--field-selector', 'involvedObject.kind=Singleton,involvedObject.name=roamer,reason=NodeLost')).items)
+            Assert-True ($events.Count -gt 0) 'no NodeLost event for roamer'
+            # Order, not duration: the force-delete came no earlier than the evicted pod's
+            # deletion deadline (in the event message) plus timeoutSeconds.
+            $event = $events | Sort-Object { [DateTime]($_.firstTimestamp ?? $_.eventTime) } | Select-Object -Last 1
+            Assert-True ($event.message -match 'deletion deadline (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z)') "no deletion deadline in '$($event.message)'"
+            $deadline = [DateTime]::ParseExact($Matches[1], "yyyy-MM-dd HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+            $forcedAt = ([DateTime]($event.firstTimestamp ?? $event.eventTime)).ToUniversalTime()
+            Assert-True ($forcedAt -ge $deadline.AddSeconds(5)) "force-deleted at $forcedAt, before deadline $deadline + 5 s"
 
             Wait-Until -Description 'anchor reports NodeLost' -TimeoutSeconds 60 -Condition {
                 $ready = (Get-Json @('get', 'sgl', 'anchor', '-n', $TestNs)).status.conditions | Where-Object type -eq 'Ready'
@@ -676,8 +689,8 @@ $podSpec
                     (kc get node $target -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}') -eq 'True'
                 }
                 kc rollout status deploy/$Release -n $OperatorNs --timeout=240s | Out-Host
-                # Back online, the kubelet is in charge again (if the outage outlasted the 300 s
-                # eviction toleration, the pod is replaced the normal way).
+                # Back online, the kubelet is in charge again (if the outage outlasted anchor's
+                # default 300 s unreachable toleration, it was evicted and is replaced the normal way).
                 Wait-SingletonRunning 'anchor' -TimeoutSeconds 240
             }
             finally {
