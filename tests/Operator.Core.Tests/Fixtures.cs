@@ -18,8 +18,37 @@ internal static class Fixtures
     public static readonly IReadOnlyList<ObservedClaim> NoStorage = [];
 
     /// <summary>The first storage entry (or a stand-in for a Singleton without storage).</summary>
-    public static V1SingletonVolume FirstVolume(V1Singleton s) =>
-        s.Spec.Storage is { Count: > 0 } v ? v[0] : new V1SingletonVolume { Name = "data", Size = "1Gi", MountPath = "/data" };
+    public static V1SingletonClaimTemplate FirstVolume(V1Singleton s) =>
+        s.Spec.VolumeClaimTemplates is { Count: > 0 } v ? v[0] : Vct("data", "1Gi");
+
+    /// <summary>A claim template as a StatefulSet would carry it.</summary>
+    public static V1SingletonClaimTemplate Vct(string name, string size, string? storageClassName = null, string? claimName = null) => new()
+    {
+        Metadata = new V1SingletonClaimMetadata { Name = name },
+        Spec = new V1SingletonClaimSpec
+        {
+            StorageClassName = storageClassName,
+            Resources = new V1SingletonClaimResources { Requests = new V1SingletonStorageRequest { Storage = size } },
+        },
+        ClaimName = claimName,
+    };
+
+    /// <summary>Adds a claim template and mounts it into the first container.</summary>
+    public static void AddVolume(V1Singleton s, V1SingletonClaimTemplate volume, string mountPath)
+    {
+        s.Spec.VolumeClaimTemplates ??= [];
+        s.Spec.VolumeClaimTemplates.Add(volume);
+        var container = s.Spec.Template.Spec.Containers[0];
+        container.VolumeMounts ??= [];
+        container.VolumeMounts.Add(new V1VolumeMount { Name = volume.Metadata.Name, MountPath = mountPath });
+    }
+
+    /// <summary>Sets persistentVolumeClaimRetentionPolicy.whenDeleted.</summary>
+    public static void SetRetain(V1Singleton s, bool retain) =>
+        s.Spec.PersistentVolumeClaimRetentionPolicy = new V1SingletonClaimRetentionPolicy
+        {
+            WhenDeleted = retain ? V1SingletonClaimRetentionPolicy.Retain : V1SingletonClaimRetentionPolicy.Delete,
+        };
 
     /// <summary>A single-claim observation for the first storage entry.</summary>
     public static IReadOnlyList<ObservedClaim> One(V1Singleton s, PvcState state) => [new(FirstVolume(s), state)];
@@ -66,10 +95,11 @@ internal static class Fixtures
         return s;
     }
 
-    public static V1Singleton WithStorage(bool retain = true) => Singleton(s => s.Spec.Storage =
-    [
-        new V1SingletonVolume { Name = "data", Size = "2Gi", MountPath = "/app/data", RetainOnDelete = retain },
-    ]);
+    public static V1Singleton WithStorage(bool retain = true) => Singleton(s =>
+    {
+        AddVolume(s, Vct("data", "2Gi"), "/app/data");
+        SetRetain(s, retain);
+    });
 
     /// <summary>The pod the operator would have created for <paramref name="s"/>, in the given phase.</summary>
     public static V1Pod OwnedPod(V1Singleton s, string phase = "Running", bool ready = true, DateTime? startedAt = null)

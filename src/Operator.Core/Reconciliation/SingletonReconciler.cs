@@ -73,11 +73,11 @@ public static class SingletonReconciler
         return actual == desired ? new PodRunning(pod) : new PodDrifted(pod, actual, desired);
     }
 
-    /// <summary>Classify the claim of one storage entry.</summary>
+    /// <summary>Classify the claim of one claim template.</summary>
     /// <param name="singleton">The owner.</param>
-    /// <param name="volume">The storage entry.</param>
-    /// <param name="claim">The claim named <c>&lt;name&gt;-&lt;volume name&gt;</c>, or null when there is none.</param>
-    public static ObservedClaim ObservePvc(V1Singleton singleton, V1SingletonVolume volume, V1PersistentVolumeClaim? claim) =>
+    /// <param name="volume">The claim template.</param>
+    /// <param name="claim">The claim named by <see cref="PvcBuilder.ClaimName"/>, or null when there is none.</param>
+    public static ObservedClaim ObservePvc(V1Singleton singleton, V1SingletonClaimTemplate volume, V1PersistentVolumeClaim? claim) =>
         new(volume, ClassifyClaim(singleton, claim));
 
     private static PvcState ClassifyClaim(V1Singleton singleton, V1PersistentVolumeClaim? claim)
@@ -127,11 +127,20 @@ public static class SingletonReconciler
     /// <summary>Decide the single next step.</summary>
     /// <param name="singleton">The Singleton as last read.</param>
     /// <param name="pod">Observed pod.</param>
-    /// <param name="claims">Observed claims, one per spec.storage entry.</param>
+    /// <param name="claims">Observed claims, one per spec.volumeClaimTemplates entry.</param>
     /// <param name="node">Observed node of the pod.</param>
     /// <param name="recovery">Operator-wide node-loss recovery defaults.</param>
     /// <param name="now">Current time (UTC); the restart back-off and node-loss timeout depend on it.</param>
-    public static ReconcileAction Decide(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, NodeState node, NodeLossRecoveryPolicy recovery, DateTime now)
+    public static ReconcileAction Decide(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, NodeState node, NodeLossRecoveryPolicy recovery, DateTime now) =>
+        Decide(singleton, pod, claims, [], node, recovery, now);
+
+    /// <inheritdoc cref="Decide(V1Singleton, PodState, IReadOnlyList{ObservedClaim}, NodeState, NodeLossRecoveryPolicy, DateTime)"/>
+    /// <param name="unreferenced">
+    /// Claims labelled for this Singleton that no current template refers to (a template was
+    /// removed or renamed, or its claimName changed). Only their owner reference is managed: they
+    /// are released when whenDeleted is Retain, so Retain protects every claim of the Singleton.
+    /// </param>
+    public static ReconcileAction Decide(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1PersistentVolumeClaim> unreferenced, NodeState node, NodeLossRecoveryPolicy recovery, DateTime now)
     {
         // The Singleton itself is going away: garbage collection owns cleanup from here.
         if (singleton.Metadata.DeletionTimestamp is not null)
@@ -145,10 +154,24 @@ public static class SingletonReconciler
             return nodeStep;
         }
 
+        // Two templates on one claim would silently share a volume. Admission rejects this; the
+        // policy is optional, so the operator refuses too (the running pod, if any, is left alone).
+        if (HasDuplicateClaimNames(singleton))
+        {
+            return new Wait(WaitReason.DuplicateClaimName, RequeueBlocked);
+        }
+
         // Storage first (rule 1): a claim must exist before the pod that mounts it.
         if (StorageStep(singleton, pod, claims) is { } step)
         {
             return step;
+        }
+
+        // Housekeeping, only once the pod is settled: Retain must hold for claims the spec no longer
+        // refers to as well, but a refused release must never hold up pod creation or replacement.
+        if (pod.Value is PodRunning && ReleaseStep(singleton, unreferenced) is { } release)
+        {
+            return release;
         }
 
         return pod switch
@@ -236,11 +259,37 @@ public static class SingletonReconciler
         return Step(new Wait(WaitReason.NodeLostRecoveryPending, remaining < RequeueBlocked ? remaining : RequeueBlocked));
     }
 
+    /// <summary>True when two claim templates resolve to the same claim name.</summary>
+    public static bool HasDuplicateClaimNames(V1Singleton singleton)
+    {
+        var names = PodBuilder.Volumes(singleton).Select(v => PvcBuilder.ClaimName(singleton.Metadata.Name, v)).ToList();
+        return names.Distinct(StringComparer.Ordinal).Count() != names.Count;
+    }
+
+    private static ReconcileAction? ReleaseStep(V1Singleton singleton, IReadOnlyList<V1PersistentVolumeClaim> unreferenced)
+    {
+        if (!PvcBuilder.RetainOnDelete(singleton))
+        {
+            return NoStep;
+        }
+
+        foreach (var claim in unreferenced)
+        {
+            if (claim.Metadata.DeletionTimestamp is null
+                && claim.Metadata.OwnerReferences?.Any(o => o.Uid == singleton.Metadata.Uid) == true)
+            {
+                return Step(new SetPvcOwnership(claim, Owned: false));
+            }
+        }
+
+        return NoStep;
+    }
+
     /// <summary>The storage action that has to happen before anything else, if any.</summary>
     /// <remarks>
     /// Returns <c>Nullable&lt;ReconcileAction&gt;</c>. Never write <c>null</c> where a union is the
     /// target type: it converts to a union whose Value is null, not to "no action".
-    /// Claims of entries removed from spec.storage are not observed: they are not ours to manage now.
+    /// Claims no template refers to any more are only released (ReleaseStep), never mounted or adopted.
     /// </remarks>
     private static ReconcileAction? StorageStep(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims)
     {
@@ -259,8 +308,8 @@ public static class SingletonReconciler
     {
         // A switch expression (not statement) keeps the compiler's exhaustiveness check.
         PvcMissing => Step(new CreatePvc(PvcBuilder.Build(singleton, observed.Volume))),
-        PvcPending p => OwnershipStep(singleton, observed.Volume, p.Claim),
-        PvcBound b => OwnershipStep(singleton, observed.Volume, b.Claim),
+        PvcPending p => OwnershipStep(singleton, p.Claim),
+        PvcBound b => OwnershipStep(singleton, b.Claim),
         // A terminating claim still mounted by the pod only finishes once that pod is gone (the
         // claim-protection finalizer), so Recreate must proceed; only creation waits.
         PvcTerminating => pod.Value is NoPod ? Step(new Wait(WaitReason.PvcTerminating, RequeueTerminating)) : NoStep,
@@ -288,11 +337,14 @@ public static class SingletonReconciler
 
     private static ReconcileAction? Step(ReconcileAction action) => action;
 
-    private static ReconcileAction? OwnershipStep(V1Singleton singleton, V1SingletonVolume volume, V1PersistentVolumeClaim claim)
+    private static ReconcileAction? OwnershipStep(V1Singleton singleton, V1PersistentVolumeClaim claim)
     {
-        var wantOwned = !volume.RetainOnDelete;
+        var wantOwned = !PvcBuilder.RetainOnDelete(singleton);
         var isOwned = claim.Metadata.OwnerReferences?.Any(o => o.Uid == singleton.Metadata.Uid) == true;
-        return wantOwned == isOwned ? NoStep : Step(new SetPvcOwnership(claim, wantOwned));
+        // A claim handed over from another Singleton must not keep that Singleton's owner
+        // reference, or deleting it would garbage-collect a claim this one mounts.
+        var otherOwner = claim.Metadata.OwnerReferences?.Any(o => OwnerReferences.IsOtherSingleton(o, singleton)) == true;
+        return wantOwned == isOwned && !otherOwner ? NoStep : Step(new SetPvcOwnership(claim, wantOwned));
     }
 
     /// <summary>True when status already reflects the observation, ignoring timestamps.</summary>

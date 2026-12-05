@@ -6,7 +6,7 @@ namespace SingletonOperator.Core.Reconciliation;
 public sealed record CreatePvc(V1PersistentVolumeClaim Claim);
 
 /// <summary>
-/// Make the claim's owner reference match spec.storage.retainOnDelete.
+/// Make the claim's owner reference match spec.persistentVolumeClaimRetentionPolicy.whenDeleted.
 /// <paramref name="Owned"/> true adds the owner reference, false removes it.
 /// </summary>
 public sealed record SetPvcOwnership(V1PersistentVolumeClaim Claim, bool Owned);
@@ -48,6 +48,9 @@ public enum WaitReason
 
     /// <summary>The pod's node is lost; the pod is force-deleted once the recovery timeout passes.</summary>
     NodeLostRecoveryPending,
+
+    /// <summary>Two claim templates resolve to the same claim name; nothing is created until the spec is fixed.</summary>
+    DuplicateClaimName,
 }
 
 /// <summary>Nothing to change; look again later.</summary>

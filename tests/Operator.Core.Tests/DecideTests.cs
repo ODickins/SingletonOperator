@@ -153,7 +153,7 @@ public sealed class DecideTests
     {
         var s = WithStorage();
         var pod = OwnedPod(s);
-        s.Spec.Storage![0].MountPath = "/elsewhere";
+        s.Spec.Template.Spec.Containers[0].VolumeMounts[0].MountPath = "/elsewhere";
 
         SingletonReconciler.ObservePod(s, pod).Value.Should().BeOfType<PodDrifted>();
     }

@@ -31,7 +31,7 @@ public static class StatusCalculator
                 Wait => PhaseFromPod(pod, previous),
                 UpdateStatus => PhaseFromPod(pod, previous),
             };
-        if (claims.Any(c => c.State.Value is PvcForeign))
+        if (claims.Any(c => c.State.Value is PvcForeign) || executed is Wait { Reason: WaitReason.DuplicateClaimName })
         {
             phase = Phases.Failed;
         }
@@ -60,9 +60,9 @@ public static class StatusCalculator
 
         var conditions = new List<V1Condition>
         {
-            Condition(previous, Conditions.Ready, ReadyCondition(pod, claims, executed, failures), singleton, now),
+            Condition(previous, Conditions.Ready, ReadyCondition(singleton.Metadata.Name, pod, claims, executed, failures), singleton, now),
             Condition(previous, Conditions.PodScheduled, ScheduledCondition(executed is CreatePod ? null : podObject), singleton, now),
-            Condition(previous, Conditions.StorageBound, StorageCondition(claims), singleton, now),
+            Condition(previous, Conditions.StorageBound, StorageCondition(claims, executed), singleton, now),
         };
 
         return new V1SingletonStatus
@@ -202,11 +202,21 @@ public static class StatusCalculator
 
     private readonly record struct Cond(bool Status, string Reason, string Message);
 
-    private static Cond ReadyCondition(PodState pod, IReadOnlyList<ObservedClaim> claims, ReconcileAction executed, int failures)
+    private static Cond ReadyCondition(string singletonName, PodState pod, IReadOnlyList<ObservedClaim> claims, ReconcileAction executed, int failures)
     {
+        if (executed is Wait { Reason: WaitReason.DuplicateClaimName })
+        {
+            return new(false, "DuplicateClaimName", "Two volumeClaimTemplates entries resolve to the same claim name (claimName, or <singleton>-<metadata.name>). Give each its own claim.");
+        }
+
         if (claims.Select(c => c.State.Value).OfType<PvcForeign>().FirstOrDefault() is { } f)
         {
-            return new(false, "ClaimNameConflict", $"PersistentVolumeClaim {f.Claim.Metadata.Name} exists and is not managed by this Singleton.");
+            // Only an unlabelled claim may be handed over; relabelling another Singleton's claim
+            // would put two pods on one volume.
+            var message = f.Claim.Metadata.Labels?.TryGetValue(SingletonLabel, out var other) == true
+                ? $"PersistentVolumeClaim {f.Claim.Metadata.Name} belongs to Singleton {other}. Choose another claim name."
+                : $"PersistentVolumeClaim {f.Claim.Metadata.Name} exists and is not managed by this Singleton. Once nothing else uses it, take it over by labelling it {SingletonLabel}={singletonName}.";
+            return new(false, "ClaimNameConflict", message);
         }
 
         if (NodeLostCondition(pod, executed) is { } nodeLost)
@@ -272,8 +282,13 @@ public static class StatusCalculator
     /// One condition for all claims: True only when every claim is bound. Otherwise the reason is
     /// that of the claim in the worst state, and the message lists every claim that is not bound.
     /// </summary>
-    private static Cond StorageCondition(IReadOnlyList<ObservedClaim> claims)
+    private static Cond StorageCondition(IReadOnlyList<ObservedClaim> claims, ReconcileAction executed)
     {
+        if (executed is Wait { Reason: WaitReason.DuplicateClaimName })
+        {
+            return new(false, "DuplicateClaimName", "No claim is created while two templates resolve to the same claim name.");
+        }
+
         if (claims.Count == 0)
         {
             return new(true, "NoStorage", "No storage requested.");
@@ -284,12 +299,12 @@ public static class StatusCalculator
         if (notBound.Count > 0)
         {
             var worst = notBound.MinBy(e => e.State.Rank);
-            return new(false, worst.State.Cond.Reason, string.Join(" ", notBound.Select(e => $"{e.Claim.Volume.Name}: {e.State.Cond.Message}")));
+            return new(false, worst.State.Cond.Reason, string.Join(" ", notBound.Select(e => $"{e.Claim.Volume.Metadata.Name}: {e.State.Cond.Message}")));
         }
 
         var drifted = each.Where(e => e.State.Cond.Reason == "ClaimSpecDiffers").ToList();
         return drifted.Count > 0
-            ? new(true, "ClaimSpecDiffers", string.Join(" ", drifted.Select(e => $"{e.Claim.Volume.Name}: {e.State.Cond.Message}")))
+            ? new(true, "ClaimSpecDiffers", string.Join(" ", drifted.Select(e => $"{e.Claim.Volume.Metadata.Name}: {e.State.Cond.Message}")))
             : new(true, "ClaimBound", claims.Count == 1 ? each[0].State.Cond.Message : $"All {claims.Count} claims are bound.");
     }
 
@@ -306,23 +321,37 @@ public static class StatusCalculator
     };
 
     /// <summary>
-    /// Differences between a storage entry and its existing claim. The operator never edits a claim
+    /// Differences between a claim template and its existing claim. The operator never edits a claim
     /// (size and class are create-time settings), so it reports them instead.
     /// </summary>
-    private static string ClaimDrift(V1SingletonVolume volume, V1PersistentVolumeClaim claim)
+    private static string ClaimDrift(V1SingletonClaimTemplate volume, V1PersistentVolumeClaim claim)
     {
         var drift = string.Empty;
         var requested = claim.Spec?.Resources?.Requests?.TryGetValue("storage", out var q) == true ? q : null;
         // Only a spec asking for more than the claim matters; a claim expanded by hand beyond the
         // spec is fine.
-        if (requested is not null && SpecExceeds(volume.Size, requested))
+        if (requested is not null && SpecExceeds(volume.Spec.Resources.Requests.Storage, requested))
         {
-            drift += $" size is {volume.Size} but the claim requests {requested}; the operator does not resize claims.";
+            drift += $" size is {volume.Spec.Resources.Requests.Storage} but the claim requests {requested}; the operator does not resize claims.";
         }
 
-        if (volume.StorageClassName is { } cls && claim.Spec?.StorageClassName is { } actual && cls != actual)
+        if (volume.Spec.StorageClassName is { } cls && claim.Spec?.StorageClassName is { } actual && cls != actual)
         {
             drift += $" storageClassName is {cls} but the claim uses {actual}; a class cannot change after creation.";
+        }
+
+        var mode = volume.Spec.VolumeMode ?? "Filesystem";
+        var actualMode = claim.Spec?.VolumeMode ?? "Filesystem";
+        if (mode != actualMode)
+        {
+            drift += $" volumeMode is {mode} but the claim uses {actualMode}.";
+        }
+
+        var modes = volume.Spec.AccessModes is { Count: > 0 } m ? m.Order(StringComparer.Ordinal).ToList() : ["ReadWriteOnce"];
+        var actualModes = (claim.Spec?.AccessModes ?? []).Order(StringComparer.Ordinal).ToList();
+        if (actualModes.Count > 0 && !modes.SequenceEqual(actualModes))
+        {
+            drift += $" accessModes are [{string.Join(", ", modes)}] but the claim has [{string.Join(", ", actualModes)}].";
         }
 
         return drift;

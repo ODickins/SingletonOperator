@@ -25,17 +25,32 @@ public sealed class V1SingletonSpec
     [JsonPropertyName("template")]
     public V1PodTemplateSpec Template { get; set; } = new();
 
-    /// <summary>Persistent volumes, each a claim mounted into every container.</summary>
-    [Description("Persistent volumes. The operator creates one claim per entry, named <singleton>-<name>, and mounts it into every container and init container.")]
+    /// <summary>Claim templates, StatefulSet style: one claim per entry, mounted by the template's volumeMounts.</summary>
+    [Description("Claim templates, as in a StatefulSet. The operator creates one PersistentVolumeClaim per entry (named <singleton>-<metadata.name> unless claimName is set) and adds a pod volume called metadata.name that refers to it. Mount it with volumeMounts in spec.template, exactly as with a StatefulSet.")]
     [Items(-1, MaxVolumes)]
+    [ValidationRule("self.all(a, self.exists_one(b, b.metadata.name == a.metadata.name))", message: "every volumeClaimTemplates entry needs its own metadata.name")]
+    [ValidationRule("self.all(a, !has(a.claimName) || self.exists_one(b, has(b.claimName) && b.claimName == a.claimName))", message: "every volumeClaimTemplates entry needs its own claimName")]
+    [JsonPropertyName("volumeClaimTemplates")]
+    public IList<V1SingletonClaimTemplate>? VolumeClaimTemplates { get; set; }
+
+    /// <summary>Upper bound on <see cref="VolumeClaimTemplates"/> entries (keeps the CEL rules cheap).</summary>
+    public const int MaxVolumes = 16;
+
+    /// <summary>What happens to the claims when the Singleton is deleted.</summary>
+    [Description("What happens to the claims when the Singleton is deleted, as in a StatefulSet. Defaults to whenDeleted: Retain.")]
+    [JsonPropertyName("persistentVolumeClaimRetentionPolicy")]
+    public V1SingletonClaimRetentionPolicy? PersistentVolumeClaimRetentionPolicy { get; set; }
+
+    /// <summary>
+    /// Removed in favour of <see cref="VolumeClaimTemplates"/>. Kept in the schema only so a Singleton
+    /// written by an earlier build keeps it (instead of the API server pruning it and the pod being
+    /// recreated without its volume). The operator translates it (<see cref="Reconciliation.LegacyStorage"/>).
+    /// </summary>
+    [Description("Removed: use volumeClaimTemplates and persistentVolumeClaimRetentionPolicy. Still honoured for Singletons created before the change (with a Warning event); new Singletons cannot set it.")]
     [XListType(XListType.Map)]
     [XListMapKeys("name")]
-    [ValidationRule("self.all(a, self.filter(b, b.mountPath == a.mountPath).size() == 1)", message: "every storage entry needs its own mountPath")]
     [JsonPropertyName("storage")]
-    public IList<V1SingletonVolume>? Storage { get; set; }
-
-    /// <summary>Upper bound on <see cref="Storage"/> entries (keeps the CEL rule cheap).</summary>
-    public const int MaxVolumes = 16;
+    public IList<V1SingletonLegacyVolume>? LegacyStorage { get; set; }
 
     /// <summary>Opt-in automatic recovery when the pod's node is lost.</summary>
     [Description("Recover automatically when the pod's node stops responding: after the timeout the pod is force-deleted so a replacement can start on another node. Unset fields use the operator's defaults (Helm values nodeLossRecovery.*).")]
@@ -56,37 +71,134 @@ public sealed class V1SingletonNodeLossRecovery
     public int? TimeoutSeconds { get; set; }
 }
 
-public sealed class V1SingletonVolume
+/// <summary>The removed spec.storage entry shape, declared only so stored values survive pruning.</summary>
+public sealed class V1SingletonLegacyVolume
 {
     [Required]
-    [Description("Name of the pod volume; the claim is named <singleton>-<name>. Changing it means a new, empty claim.")]
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [Required]
+    [Pattern(SingletonConstants.QuantityPattern)]
+    [JsonPropertyName("size")]
+    public string? Size { get; set; }
+
+    [JsonPropertyName("storageClassName")]
+    public string? StorageClassName { get; set; }
+
+    [Required]
+    [Pattern("^(/[^/]+)+$")]
+    [Length(1, 256)]
+    [JsonPropertyName("mountPath")]
+    public string? MountPath { get; set; }
+
+    [JsonPropertyName("retainOnDelete")]
+    public bool? RetainOnDelete { get; set; }
+}
+
+public sealed class V1SingletonClaimRetentionPolicy
+{
+    public const string Retain = "Retain";
+    public const string Delete = "Delete";
+
+    [Description("Retain keeps the claims when the Singleton is deleted; Delete removes them with it. Defaults to Retain.")]
+    [EnumValues(Retain, Delete)]
+    [JsonPropertyName("whenDeleted")]
+    public string? WhenDeleted { get; set; }
+
+    [Description("Accepted so a StatefulSet's policy can be pasted in unchanged. It has no effect: a Singleton never scales.")]
+    [EnumValues(Retain, Delete)]
+    [JsonPropertyName("whenScaled")]
+    public string? WhenScaled { get; set; }
+}
+
+public sealed class V1SingletonClaimTemplate
+{
+    [Description("Accepted so a StatefulSet's template can be pasted in unchanged; ignored.")]
+    [JsonPropertyName("apiVersion")]
+    public string? ApiVersion { get; set; }
+
+    [Description("Accepted so a StatefulSet's template can be pasted in unchanged; ignored.")]
+    [JsonPropertyName("kind")]
+    public string? Kind { get; set; }
+
+    [Required]
+    [Description("Name of the template. The pod volume gets this name; refer to it from volumeMounts.")]
+    [JsonPropertyName("metadata")]
+    public V1SingletonClaimMetadata Metadata { get; set; } = new();
+
+    [Required]
+    [Description("Spec of the claim. Only used when the claim is created: the operator never edits an existing claim.")]
+    [JsonPropertyName("spec")]
+    public V1SingletonClaimSpec Spec { get; set; } = new();
+
+    [Description("Name of the claim. Defaults to <singleton>-<metadata.name>. Set it to take over an existing claim, for example data-web-0 left behind by StatefulSet web; label that claim odickins.github.io/singleton=<singleton> to hand it over. Changing it points the pod at a different claim and recreates the pod.")]
+    [Pattern("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")]
+    [Length(1, 253)]
+    [JsonPropertyName("claimName")]
+    public string? ClaimName { get; set; }
+}
+
+public sealed class V1SingletonClaimMetadata
+{
+    [Description("Accepted so an exported StatefulSet template (creationTimestamp: null) can be pasted in; ignored.")]
+    [JsonPropertyName("creationTimestamp")]
+    public string? CreationTimestamp { get; set; }
+
+    [Required]
+    [Description("Name of the template and of the pod volume. Changing it means a new, empty claim unless claimName is set.")]
     [Pattern("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")]
     [Length(1, 63)]
     [JsonPropertyName("name")]
     public string Name { get; set; } = string.Empty;
 
+    [Description("Labels for the claim, set when it is created.")]
+    [JsonPropertyName("labels")]
+    public IDictionary<string, string>? Labels { get; set; }
+
+    [Description("Annotations for the claim, set when it is created.")]
+    [JsonPropertyName("annotations")]
+    public IDictionary<string, string>? Annotations { get; set; }
+}
+
+public sealed class V1SingletonClaimSpec
+{
+    [Description("Access modes of the claim. Defaults to [ReadWriteOnce].")]
+    [Items(-1, 4)]
+    [ValidationRule("self.all(m, m in ['ReadWriteOnce', 'ReadOnlyMany', 'ReadWriteMany', 'ReadWriteOncePod'])", message: "accessModes may only contain ReadWriteOnce, ReadOnlyMany, ReadWriteMany and ReadWriteOncePod")]
+    [JsonPropertyName("accessModes")]
+    public IList<string>? AccessModes { get; set; }
+
+    [Description("Storage class for the claim. Omit to use the cluster default. A class cannot change after the claim is created.")]
+    [JsonPropertyName("storageClassName")]
+    public string? StorageClassName { get; set; }
+
+    [Description("Filesystem (the default) or Block.")]
+    [EnumValues("Filesystem", "Block")]
+    [JsonPropertyName("volumeMode")]
+    public string? VolumeMode { get; set; }
+
+    [Required]
+    [Description("Requested resources. Only requests.storage is used.")]
+    [JsonPropertyName("resources")]
+    public V1SingletonClaimResources Resources { get; set; } = new();
+}
+
+public sealed class V1SingletonClaimResources
+{
+    [Required]
+    [JsonPropertyName("requests")]
+    public V1SingletonStorageRequest Requests { get; set; } = new();
+}
+
+public sealed class V1SingletonStorageRequest
+{
     [Required]
     [Description("Requested size of the claim, e.g. 2Gi. Changing it later neither resizes the claim nor restarts the pod; the StorageBound condition reports the difference.")]
     // The Kubernetes resource.Quantity grammar (positive values only).
     [Pattern(SingletonConstants.QuantityPattern)]
-    [JsonPropertyName("size")]
-    public string Size { get; set; } = string.Empty;
-
-    [Description("Storage class for the claim. Omit to use the cluster default. Only used when the claim is created.")]
-    [JsonPropertyName("storageClassName")]
-    public string? StorageClassName { get; set; }
-
-    [Required]
-    [Description("Absolute path where the volume is mounted in every container and init container. No trailing slash, no empty segments.")]
-    [Pattern("^(/[^/]+)+$")]
-    [Length(1, 256)]
-    [JsonPropertyName("mountPath")]
-    public string MountPath { get; set; } = string.Empty;
-
-    [Description("Keep the claim when the Singleton is deleted. Defaults to true.")]
-    [DefaultValue(true)]
-    [JsonPropertyName("retainOnDelete")]
-    public bool RetainOnDelete { get; set; } = true;
+    [JsonPropertyName("storage")]
+    public string Storage { get; set; } = string.Empty;
 }
 
 public sealed class V1SingletonStatus

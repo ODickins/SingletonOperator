@@ -12,19 +12,28 @@ kind: Singleton
 metadata:
   name: uptime-kuma
 spec:
-  storage:              # optional, up to 16 entries; one claim each
-    - name: data        # pod volume name -> claim "uptime-kuma-data"
-      size: 2Gi
-      mountPath: /app/data
-      # storageClassName: fast    # default: cluster default class
-      # retainOnDelete: true      # default: true
-  # nodeLossRecovery:   # optional, see "Node-loss recovery"
+  volumeClaimTemplates:           # optional, as in a StatefulSet; up to 16, one claim each
+    - metadata:
+        name: data                # pod volume name -> claim "uptime-kuma-data"
+      # claimName: data-kuma-0    # optional: use this claim name instead (take over an existing claim)
+      spec:
+        accessModes: [ReadWriteOnce]
+        # storageClassName: fast  # default: cluster default class
+        resources:
+          requests:
+            storage: 2Gi
+  # persistentVolumeClaimRetentionPolicy:
+  #   whenDeleted: Retain         # default; Delete removes the claims with the Singleton
+  # nodeLossRecovery:             # optional, see "Node-loss recovery"
   #   enabled: true
-  template:             # a normal PodTemplateSpec
+  template:                       # a normal PodTemplateSpec
     spec:
       containers:
         - name: uptime-kuma
           image: louislam/uptime-kuma:1
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
 ```
 
 ```console
@@ -45,7 +54,7 @@ A StatefulSet looks close, but it is built for ordered, scalable sets, not for "
 | Can be scaled to 2 by accident (`kubectl scale`, an HPA, a bad values file) | yes | no: there is no `replicas` field and no `/scale` subresource |
 | Pod name | `name-0` | exactly `metadata.name` |
 | Template change | RollingUpdate by default; with `podManagementPolicy: Parallel` or `maxUnavailable` tuning it is easy to get it wrong | always Recreate: old pod fully gone before the new one is created |
-| Claim lifetime | `volumeClaimTemplates`, retention policy per StatefulSet | one claim, `retainOnDelete` per Singleton, can be flipped later |
+| Claim lifetime | `volumeClaimTemplates`, `persistentVolumeClaimRetentionPolicy` | the same two fields; the policy can be flipped later and the claims follow |
 | Failed/Succeeded pod | stays until the controller recreates it | deleted, then recreated on the next reconcile |
 | Status | replicas counts | `phase`, `podName`, `restartCount`, `lastRestartTime`, `Ready`/`PodScheduled`/`StorageBound` conditions |
 
@@ -54,27 +63,42 @@ runs two pods at once (`maxSurge`, a new ReplicaSet while the old pod is still t
 
 ### Moving from a StatefulSet
 
-It is not a rename of `kind:`. Change the manifest like this:
+The spec is deliberately StatefulSet-shaped. Change the manifest like this:
 
 | StatefulSet | Singleton |
 |---|---|
 | `apiVersion: apps/v1`, `kind: StatefulSet` | `apiVersion: odickins.github.io/v1`, `kind: Singleton` |
-| `replicas`, `selector`, `serviceName`, `updateStrategy`, `podManagementPolicy` | drop them: always one pod, no selector, Recreate |
-| `template` | `template`, unchanged (env, `envFrom`, Secrets, ConfigMaps, probes, affinity all work as usual) |
-| `volumeClaimTemplates` | `storage` entries (`name`, `size`, `storageClassName`, `mountPath`) |
-| pod `<name>-0`, claims `<template>-<name>-0` | pod `<name>`, claims `<name>-<entry>` |
+| `replicas`, `selector`, `serviceName`, `updateStrategy`, `podManagementPolicy`, `minReadySeconds`, `ordinals` | drop them: always one pod, no selector, Recreate |
+| `template` | `template`, unchanged (env, `envFrom`, Secrets, ConfigMaps, probes, affinity, `volumeMounts` all work as usual) |
+| `volumeClaimTemplates` | `volumeClaimTemplates`, same shape (see below for the fields used) |
+| `persistentVolumeClaimRetentionPolicy` | unchanged; `whenScaled` is accepted and ignored |
+| pod `<name>-0`, claims `<template>-<name>-0` | pod `<name>`, claims `<name>-<template>` unless `claimName` is set |
 | Service selecting template labels | same, or `odickins.github.io/singleton: <name>` (only the operator can set that label) |
 
-Existing data: the claim names differ (`data-myapp-0` becomes `myapp-data`). Either copy the data
-into the new claim, or hand the old volume over before creating the Singleton:
+Fields the claim templates use: `metadata.name`, `metadata.labels`, `metadata.annotations`, and
+`spec.accessModes` (default `[ReadWriteOnce]`), `spec.storageClassName`, `spec.volumeMode` and
+`spec.resources.requests.storage`. `apiVersion`, `kind` and `metadata.creationTimestamp` on an entry are accepted and ignored.
+Remove anything else (`status`, `selector`, `dataSource`, `limits`, ...): `kubectl apply` rejects
+unknown fields by default.
 
-1. Set the old PersistentVolume's `persistentVolumeReclaimPolicy` to `Retain`, delete the
-   StatefulSet and its claim, then remove `spec.claimRef` from the PV so it becomes `Available`.
-2. Create the new claim yourself, named `<name>-<entry>`, labelled
-   `odickins.github.io/singleton: <name>`, with `spec.volumeName: <the PV>` and the same size and
-   class. The label is what marks a claim as the Singleton's: the operator adopts a labelled claim
-   (and sets its owner reference per `retainOnDelete`), while an unlabelled claim with that name is
-   treated as a conflict and never mounted.
+**Keeping the data.** A StatefulSet's claims survive its deletion by default
+(`whenDeleted: Retain`). To carry one over:
+
+1. Delete the StatefulSet and wait for its pod to be gone:
+   `kubectl delete sts myapp --cascade=foreground --wait`. The claim, say `data-myapp-0`, stays.
+   The operator does not check whether another pod still uses a claim, so do not hand it over
+   while `myapp-0` is terminating.
+2. Add `claimName: data-myapp-0` to the matching `volumeClaimTemplates` entry and apply the
+   Singleton. It reports `ClaimNameConflict` and starts nothing: a claim the Singleton did not
+   create is never mounted until you hand it over.
+3. Hand it over: `kubectl label pvc data-myapp-0 odickins.github.io/singleton=myapp`. The operator
+   adopts it (setting its owner reference per `whenDeleted`) and starts the pod on it.
+
+`claimName` stays in the spec for as long as the claim is in use. To rebind a volume whose claim
+is already gone instead: set the PersistentVolume's `persistentVolumeReclaimPolicy` to `Retain`,
+remove its `spec.claimRef` so it becomes `Available`, then create the claim yourself (named
+`<name>-<template>` or your `claimName`, labelled as above, with `spec.volumeName` set to the PV
+and the same size and class).
 
 ### PodDisruptionBudgets
 
@@ -219,9 +243,35 @@ Main values (full list and schema: [`values.yaml`](charts/singleton-operator/val
 ### Upgrading the operator
 
 Upgrading the image does **not** restart Singleton pods. The `odickins.github.io/template-hash` covers only
-what you wrote that reaches the pod (`spec.template` and each storage entry's `name` and
-`mountPath`), canonicalised, not what the operator injects; a unit test pins the hash so an accidental change fails CI. If a new
+what you wrote that reaches the pod (`spec.template` and each claim template's name and claim
+name), canonicalised, not what the operator injects; a unit test pins the hash so an accidental change fails CI. If a new
 version injects something differently, it reaches each pod the next time that pod is recreated.
+
+**Builds that used `spec.storage`.** Earlier development builds had a flat `spec.storage` list,
+since replaced by `volumeClaimTemplates` and `persistentVolumeClaimRetentionPolicy`. A Singleton
+created with it keeps working: the operator reads each entry as a claim template of the same name
+(so the same claim, `<name>-<entry>`) plus the mount the old build added to every container and
+init container, and publishes a `StorageFieldRemoved` Warning event. Its pod is recreated once
+after the upgrade, because the template hash is computed differently; it gets the same claims.
+`retainOnDelete` was per entry and the policy is per Singleton: the translation uses `Delete` only
+when every entry had `retainOnDelete: false`, otherwise `Retain` (claims are released, never put at
+risk). With the admission policy installed, new Singletons cannot set `spec.storage`, and neither can
+an edit that keeps it.
+
+To migrate, in **one** update: add a `volumeClaimTemplates` entry per old entry, with
+`metadata.name` equal to the old `name` (otherwise you get a new, empty claim); add a `volumeMounts`
+entry for it to every container that needs it; set `persistentVolumeClaimRetentionPolicy` if you
+want `Delete`; and remove `spec.storage`. `kubectl apply` of the new manifest does that when the
+Singleton was created with `kubectl apply`. If it was created with `kubectl create` or another
+field manager, `kubectl apply` keeps `spec.storage` and is rejected: use `kubectl replace` instead.
+The pod restarts once more unless your `volumeMounts` match the translated ones exactly (the old
+mounts, in `storage` order, after any of your own, in every container and init container); that
+restart keeps the same claims.
+
+Rolling back to a build that predates `volumeClaimTemplates` is not supported: its CRD drops the
+new fields, so it would recreate each pod without its volumes (which the API server refuses, as
+the volumeMounts name a volume that no longer exists). The claims and data are untouched; upgrade
+again to recover.
 
 `helm rollback` works like an upgrade: it re-applies the older CRD and Deployment, and never
 deletes the CRD.
@@ -257,29 +307,31 @@ package the operator is built with (see `Directory.Packages.props`). Pod fields 
 are pruned by the API server, and `kubectl` reports them as unknown fields when you apply.
 Resource quantities accept numbers and strings (`cpu: 1`, `memory: 64Mi`) as in a Pod.
 
-Each `spec.storage` entry becomes one `ReadWriteOnce` claim, `<singleton>-<name>`, mounted at its
-`mountPath` into every container and init container. Entries are keyed by `name` and every
-`mountPath` must be unique. For anything else (existing claims, ConfigMaps, Secrets, `emptyDir`)
-use ordinary `volumes`/`volumeMounts` in the template.
+Each `spec.volumeClaimTemplates` entry becomes one claim, `<singleton>-<metadata.name>` (or
+`claimName` when set), and a pod volume called `metadata.name` that refers to it. As in a
+StatefulSet, containers mount it through their own `volumeMounts`; a container without one does
+not see the claim. Template names and `claimName`s must be unique, and a template name must not
+match a volume in `template.spec.volumes` (the admission policy rejects that). For anything else
+(ConfigMaps, Secrets, `emptyDir`) use ordinary `volumes`/`volumeMounts` in the template.
 
-A claim is created once and never edited. Changing an entry's `size` or `storageClassName`
+A claim is created once and never edited. Changing a template's size or `storageClassName`
 later neither resizes the claim nor restarts the pod. When the spec asks for more than the claim
-requests, or names a different class, the `StorageBound` condition switches to reason
+requests, or names a different class, volume mode or access modes, the `StorageBound` condition switches to reason
 `ClaimSpecDiffers` and says what differs (a claim grown by hand beyond the spec is fine). To grow a volume, use a storage class with
-`allowVolumeExpansion` and edit the claim directly. Changing a `mountPath`, renaming an entry
-(which means a new, empty claim) or adding/removing entries recreates the pod; reordering them
-does not. A removed entry's claim is no longer managed: it keeps whatever owner reference it had,
-so a claim whose entry had `retainOnDelete: false` is still deleted with the Singleton. Set
-`retainOnDelete: true` before removing an entry to keep its claim. Mount paths must be absolute,
-without a trailing slash, and unique, and an entry's `name` must not match a volume in
-`template.spec.volumes` (the admission policy rejects both).
+`allowVolumeExpansion` and edit the claim directly. Renaming a template (which means a new, empty
+claim), changing `claimName` or adding/removing templates recreates the pod; reordering them does
+not. A claim no template refers to any more is left in place and not mounted. It keeps whatever
+owner reference it had, so under `whenDeleted: Delete` it is still deleted with the Singleton;
+switching to `Retain` releases it along with the others. Two templates that resolve to the same
+claim name are refused (`DuplicateClaimName`).
 
 ### Deleting a Singleton
 
-Owner references hand cleanup to the garbage collector: the pod is always deleted. The claim is
-deleted only when its entry has `retainOnDelete: false`; by default it is kept and reused if a
-Singleton with the same name and entry is created again. Changing `retainOnDelete` on a live Singleton
-adds or removes the claim's owner reference accordingly.
+Owner references hand cleanup to the garbage collector: the pod is always deleted. The claims are
+deleted only with `persistentVolumeClaimRetentionPolicy.whenDeleted: Delete`; by default (`Retain`)
+they are kept and reused if a Singleton with the same name and templates is created again. Changing
+`whenDeleted` on a live Singleton adds or removes the owner references of the claims its templates
+refer to; `Retain` also releases any earlier claim still labelled for it.
 
 ## Security
 
@@ -358,7 +410,7 @@ public static ReconcileAction Decide(V1Singleton singleton, PodState pod, PvcSta
 calls `Decide`, executes the one action and requeues. Compared with the original sketch, two cases
 were added: `PodForeign`/`PvcForeign` (an object with the expected name that this Singleton does
 not own is never touched; the Singleton reports `Failed` with a `PodNameConflict` or `ClaimNameConflict` reason on its `Ready` condition) and
-`SetPvcOwnership` (honour a changed `retainOnDelete`).
+`SetPvcOwnership` (honour a changed `persistentVolumeClaimRetentionPolicy.whenDeleted`).
 
 KubeOps only watches the primary resource, so `OwnedResourceWatcher` watches pods and claims
 labelled `odickins.github.io/singleton` and requeues their Singleton immediately.
@@ -397,5 +449,5 @@ The scripts find an SDK matching `global.json` on `PATH`, in `$env:DOTNET_ROOT` 
 The e2e suite covers: one pod + bound PVC; a deleted pod comes back; a template change recreates
 the pod with no overlap (the replacement appears only after the old pod's DELETED watch event,
 and after its full grace period); `kubectl scale` fails; both admission policies; leader failover;
-Singleton deletion with and without `retainOnDelete`; `helm upgrade` applying a CRD change; and
+taking over a StatefulSet-style claim with `claimName`; Singleton deletion with `whenDeleted: Retain` and `Delete`; `helm upgrade` applying a CRD change; and
 `helm uninstall` leaving the CRD and existing Singletons in place.

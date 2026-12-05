@@ -26,27 +26,120 @@ public sealed class StorageTests
     public void Custom_volume_name_and_class_are_used()
     {
         var s = WithStorage();
-        s.Spec.Storage![0].Name = "state";
-        s.Spec.Storage[0].StorageClassName = "fast";
+        s.Spec.VolumeClaimTemplates![0].Metadata.Name = "state";
+        s.Spec.VolumeClaimTemplates[0].Spec.StorageClassName = "fast";
 
-        var claim = PvcBuilder.Build(s, s.Spec.Storage[0]);
+        var claim = PvcBuilder.Build(s, s.Spec.VolumeClaimTemplates[0]);
 
         claim.Metadata.Name.Should().Be("kuma-state");
         claim.Spec.StorageClassName.Should().Be("fast");
     }
 
     [Fact]
+    public void Claim_takes_labels_annotations_access_modes_and_volume_mode_from_the_template()
+    {
+        var volume = Vct("data", "2Gi");
+        volume.Metadata.Labels = new Dictionary<string, string> { ["tier"] = "gold", [SingletonConstants.SingletonLabel] = "spoofed" };
+        volume.Metadata.Annotations = new Dictionary<string, string> { ["backup"] = "daily" };
+        volume.Spec.AccessModes = ["ReadWriteOncePod"];
+        volume.Spec.VolumeMode = "Block";
+        var s = Singleton(x => AddVolume(x, volume, "/app/data"));
+
+        var claim = PvcBuilder.Build(s, volume);
+
+        claim.Metadata.Labels.Should().Contain("tier", "gold").And.Contain(SingletonConstants.SingletonLabel, Name);
+        claim.Metadata.Annotations.Should().Equal(new Dictionary<string, string> { ["backup"] = "daily" });
+        claim.Spec.AccessModes.Should().Equal("ReadWriteOncePod");
+        claim.Spec.VolumeMode.Should().Be("Block");
+        claim.Spec.Resources.Requests["storage"].ToString().Should().Be("2Gi");
+    }
+
+    [Fact]
+    public void Claim_defaults_to_read_write_once()
+    {
+        var s = WithStorage();
+
+        PvcBuilder.Build(s, FirstVolume(s)).Spec.AccessModes.Should().Equal("ReadWriteOnce");
+    }
+
+    [Fact]
+    public void Claim_name_override_names_the_claim()
+    {
+        var s = Singleton(x => AddVolume(x, Vct("data", "2Gi", claimName: "data-web-0"), "/app/data"));
+
+        PvcBuilder.Build(s, FirstVolume(s)).Metadata.Name.Should().Be("data-web-0");
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("Retain", true)]
+    [InlineData("Delete", false)]
+    public void Retention_defaults_to_retain(string? whenDeleted, bool retained)
+    {
+        var s = WithStorage();
+        s.Spec.PersistentVolumeClaimRetentionPolicy = whenDeleted is null ? null : new() { WhenDeleted = whenDeleted, WhenScaled = "Delete" };
+
+        PvcBuilder.RetainOnDelete(s).Should().Be(retained);
+    }
+
+    [Fact]
+    public void Foreign_claim_condition_says_how_to_take_it_over()
+    {
+        var s = WithStorage();
+        var claim = Claim(s);
+        claim.Metadata.Labels.Clear();
+
+        var ready = Compute(s, new NoPod(), ObservePvc(s, claim), new UpdateStatus(), Now)
+            .Conditions.Single(c => c.Type == SingletonConstants.Conditions.Ready);
+
+        ready.Reason.Should().Be("ClaimNameConflict");
+        ready.Message.Should().Contain($"labelling it {SingletonConstants.SingletonLabel}={Name}");
+    }
+
+    [Fact]
+    public void Claim_of_another_singleton_is_never_offered_for_takeover()
+    {
+        var s = WithStorage();
+        var claim = Claim(s);
+        claim.Metadata.Labels[SingletonConstants.SingletonLabel] = "other";
+
+        var ready = Compute(s, new NoPod(), ObservePvc(s, claim), new UpdateStatus(), Now)
+            .Conditions.Single(c => c.Type == SingletonConstants.Conditions.Ready);
+
+        ready.Reason.Should().Be("ClaimNameConflict");
+        ready.Message.Should().Contain("belongs to Singleton other").And.NotContain("labelling");
+    }
+
+    [Theory]
+    [InlineData("Block", null, "volumeMode")]
+    [InlineData(null, "ReadWriteMany", "accessModes")]
+    public void Volume_and_access_mode_differences_are_reported(string? templateMode, string? templateAccess, string expected)
+    {
+        var volume = Vct("data", "2Gi");
+        volume.Spec.VolumeMode = templateMode;
+        volume.Spec.AccessModes = templateAccess is null ? null : [templateAccess];
+        var s = Singleton(x => AddVolume(x, volume, "/app/data"));
+        var claim = Claim(WithStorage());
+
+        var bound = Compute(s, new NoPod(), ObservePvc(s, claim), new UpdateStatus(), Now)
+            .Conditions.Single(c => c.Type == SingletonConstants.Conditions.StorageBound);
+
+        bound.Reason.Should().Be("ClaimSpecDiffers");
+        bound.Message.Should().Contain(expected);
+    }
+
+    [Fact]
     public void Retained_claim_has_no_owner_reference()
     {
         var s = WithStorage(retain: true);
-        PvcBuilder.Build(s, s.Spec.Storage![0]).Metadata.OwnerReferences.Should().BeNull();
+        PvcBuilder.Build(s, s.Spec.VolumeClaimTemplates![0]).Metadata.OwnerReferences.Should().BeNull();
     }
 
     [Fact]
     public void Non_retained_claim_is_owned_by_the_singleton()
     {
         var s = WithStorage(retain: false);
-        var owner = PvcBuilder.Build(s, s.Spec.Storage![0]).Metadata.OwnerReferences.Should().ContainSingle().Subject;
+        var owner = PvcBuilder.Build(s, s.Spec.VolumeClaimTemplates![0]).Metadata.OwnerReferences.Should().ContainSingle().Subject;
 
         owner.Uid.Should().Be(Uid);
         owner.Kind.Should().Be("Singleton");
@@ -105,7 +198,7 @@ public sealed class StorageTests
     {
         var s = WithStorage(retain: true);
         var claim = Claim(s);
-        s.Spec.Storage![0].RetainOnDelete = false;
+        SetRetain(s, retain: false);
 
         Decide(s, new NoPod(), ObservePvc(s, claim)).Value
             .Should().BeOfType<SetPvcOwnership>().Which.Owned.Should().BeTrue();
@@ -116,7 +209,7 @@ public sealed class StorageTests
     {
         var s = WithStorage(retain: false);
         var claim = Claim(s);
-        s.Spec.Storage![0].RetainOnDelete = true;
+        SetRetain(s, retain: true);
 
         Decide(s, new PodRunning(OwnedPod(s)), ObservePvc(s, claim)).Value
             .Should().BeOfType<SetPvcOwnership>().Which.Owned.Should().BeFalse();
@@ -135,7 +228,7 @@ public sealed class StorageTests
     public void No_storage_means_no_claims_and_no_storage_step()
     {
         PodBuilder.Volumes(Singleton()).Should().BeEmpty();
-        PodBuilder.Volumes(Singleton(x => x.Spec.Storage = [])).Should().BeEmpty();
+        PodBuilder.Volumes(Singleton(x => x.Spec.VolumeClaimTemplates = [])).Should().BeEmpty();
         Decide(Singleton(), new NoPod(), NoStorage).Value.Should().BeOfType<CreatePod>();
     }
 
@@ -174,7 +267,7 @@ public sealed class StorageTests
     [Fact]
     public void Size_or_class_differing_from_the_claim_is_reported_not_acted_on()
     {
-        var s = Singleton(x => x.Spec.Storage = [new() { Name = "data", Size = "5Gi", StorageClassName = "fast", MountPath = "/app/data" }]);
+        var s = Singleton(x => AddVolume(x, Vct("data", "5Gi", storageClassName: "fast"), "/app/data"));
         var claim = Claim(WithStorage());
         claim.Spec.StorageClassName = "standard";
         var pod = SingletonReconciler.ObservePod(s, OwnedPod(s));
@@ -192,7 +285,7 @@ public sealed class StorageTests
     [Fact]
     public void Equal_quantities_in_different_units_are_not_drift()
     {
-        var s = Singleton(x => x.Spec.Storage = [new() { Name = "data", Size = "2048Mi", MountPath = "/app/data" }]);
+        var s = Singleton(x => AddVolume(x, Vct("data", "2048Mi"), "/app/data"));
         var status = Compute(s, new NoPod(), ObservePvc(s, Claim(WithStorage())), new UpdateStatus(), Now);
 
         status.Conditions.Single(c => c.Type == SingletonConstants.Conditions.StorageBound).Reason.Should().Be("ClaimBound");

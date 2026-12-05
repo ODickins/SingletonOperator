@@ -21,9 +21,9 @@ public static class PodBuilder
 
     /// <summary>
     /// Hash stored in <see cref="SingletonConstants.TemplateHashAnnotation"/>. It covers only user input
-    /// that reaches the pod: spec.template, plus each storage entry's name and mountPath (sorted by
-    /// name, so reordering the list changes nothing). Claim-only settings (size, storageClassName,
-    /// retainOnDelete) are excluded because changing them cannot change the pod. The input is
+    /// that reaches the pod: spec.template, plus each claim template's name and claim name (sorted by
+    /// name, so reordering the list changes nothing). Claim-only settings (spec, labels, retention
+    /// policy) are excluded because changing them cannot change the pod. The input is
     /// canonicalised (object keys sorted, nulls dropped) and the hash does not include what the
     /// operator injects, so upgrading the operator never restarts existing pods; injection changes
     /// in a new version reach a pod the next time it is recreated.
@@ -34,21 +34,21 @@ public static class PodBuilder
         var storage = volumes.Count == 0
             ? null
             : new JsonArray([.. volumes
-                .OrderBy(v => v.Name, StringComparer.Ordinal)
-                .Select(v => (JsonNode)new JsonObject { ["mountPath"] = v.MountPath, ["name"] = v.Name })]);
+                .OrderBy(v => v.Metadata.Name, StringComparer.Ordinal)
+                .Select(v => (JsonNode)new JsonObject { ["claimName"] = PvcBuilder.ClaimName(singleton.Metadata.Name, v), ["name"] = v.Metadata.Name })]);
         var input = new JsonObject
         {
             ["template"] = JsonNode.Parse(KubernetesJson.Serialize(singleton.Spec.Template)),
-            ["storage"] = storage,
+            ["volumeClaimTemplates"] = storage,
         };
         var canonical = Canonicalize(input)?.ToJsonString() ?? "null";
         var digest = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
         return Convert.ToHexStringLower(digest.AsSpan(0, 10));
     }
 
-    /// <summary>The Singleton's storage entries; empty when spec.storage is unset.</summary>
-    public static IReadOnlyList<V1SingletonVolume> Volumes(V1Singleton singleton) =>
-        singleton.Spec.Storage is { Count: > 0 } list ? [.. list] : [];
+    /// <summary>The Singleton's claim templates; empty when spec.volumeClaimTemplates is unset.</summary>
+    public static IReadOnlyList<V1SingletonClaimTemplate> Volumes(V1Singleton singleton) =>
+        singleton.Spec.VolumeClaimTemplates is { Count: > 0 } list ? [.. list] : [];
 
     /// <summary>Sorted object keys, no null members, so equal specs hash equal regardless of field order.</summary>
     private static JsonNode? Canonicalize(JsonNode? node) => node switch
@@ -100,25 +100,20 @@ public static class PodBuilder
         };
     }
 
-    private static void InjectStorage(V1PodSpec spec, string singletonName, V1SingletonVolume volume)
+    /// <summary>
+    /// Adds the pod volume for one claim template, as a StatefulSet does. Mounting it is up to the
+    /// template's volumeMounts. A template volume with the same name is replaced (admission rejects
+    /// that spec, so this only matters when the policy is not installed).
+    /// </summary>
+    private static void InjectStorage(V1PodSpec spec, string singletonName, V1SingletonClaimTemplate volume)
     {
-        var volumes = spec.Volumes?.Where(v => v.Name != volume.Name).ToList() ?? [];
+        var volumes = spec.Volumes?.Where(v => v.Name != volume.Metadata.Name).ToList() ?? [];
         volumes.Add(new V1Volume
         {
-            Name = volume.Name,
+            Name = volume.Metadata.Name,
             PersistentVolumeClaim = new V1PersistentVolumeClaimVolumeSource { ClaimName = PvcBuilder.ClaimName(singletonName, volume) },
         });
         spec.Volumes = volumes;
-
-        // Every container, including init and sidecar containers, sees the same volume.
-        foreach (var container in spec.Containers.Concat(spec.InitContainers ?? []))
-        {
-            var mounts = container.VolumeMounts?
-                .Where(m => m.Name != volume.Name && m.MountPath != volume.MountPath)
-                .ToList() ?? [];
-            mounts.Add(new V1VolumeMount { Name = volume.Name, MountPath = volume.MountPath });
-            container.VolumeMounts = mounts;
-        }
     }
 
     private static V1PodTemplateSpec Clone(V1PodTemplateSpec template) =>
@@ -127,30 +122,46 @@ public static class PodBuilder
 
 public static class PvcBuilder
 {
-    public static string ClaimName(string singletonName, V1SingletonVolume volume) => $"{singletonName}-{volume.Name}";
+    /// <summary>The claim's name: claimName when set, otherwise &lt;singleton&gt;-&lt;template name&gt;.</summary>
+    public static string ClaimName(string singletonName, V1SingletonClaimTemplate volume) =>
+        volume.ClaimName is { Length: > 0 } name ? name : $"{singletonName}-{volume.Metadata.Name}";
 
-    public static V1PersistentVolumeClaim Build(V1Singleton singleton, V1SingletonVolume volume) => new()
+    /// <summary>True unless persistentVolumeClaimRetentionPolicy.whenDeleted is Delete.</summary>
+    public static bool RetainOnDelete(V1Singleton singleton) =>
+        singleton.Spec.PersistentVolumeClaimRetentionPolicy?.WhenDeleted != V1SingletonClaimRetentionPolicy.Delete;
+
+    public static V1PersistentVolumeClaim Build(V1Singleton singleton, V1SingletonClaimTemplate volume)
     {
-        ApiVersion = "v1",
-        Kind = "PersistentVolumeClaim",
-        Metadata = new V1ObjectMeta
+        var labels = new Dictionary<string, string>(volume.Metadata.Labels ?? new Dictionary<string, string>(), StringComparer.Ordinal)
         {
-            Name = ClaimName(singleton.Metadata.Name, volume),
-            NamespaceProperty = singleton.Metadata.NamespaceProperty,
-            Labels = new Dictionary<string, string> { [SingletonConstants.SingletonLabel] = singleton.Metadata.Name },
-            // Rule 1 / 10: only an owned claim is garbage-collected with the Singleton.
-            OwnerReferences = volume.RetainOnDelete ? null : [OwnerReferences.Owner(singleton)],
-        },
-        Spec = new V1PersistentVolumeClaimSpec
+            [SingletonConstants.SingletonLabel] = singleton.Metadata.Name,
+        };
+        var annotations = volume.Metadata.Annotations is { Count: > 0 } a ? new Dictionary<string, string>(a, StringComparer.Ordinal) : null;
+        return new()
         {
-            AccessModes = ["ReadWriteOnce"],
-            StorageClassName = volume.StorageClassName,
-            Resources = new V1VolumeResourceRequirements
+            ApiVersion = "v1",
+            Kind = "PersistentVolumeClaim",
+            Metadata = new V1ObjectMeta
             {
-                Requests = new Dictionary<string, ResourceQuantity> { ["storage"] = new ResourceQuantity(volume.Size) },
+                Name = ClaimName(singleton.Metadata.Name, volume),
+                NamespaceProperty = singleton.Metadata.NamespaceProperty,
+                Labels = labels,
+                Annotations = annotations,
+                // Rule 1 / 10: only an owned claim is garbage-collected with the Singleton.
+                OwnerReferences = RetainOnDelete(singleton) ? null : [OwnerReferences.Owner(singleton)],
             },
-        },
-    };
+            Spec = new V1PersistentVolumeClaimSpec
+            {
+                AccessModes = volume.Spec.AccessModes is { Count: > 0 } modes ? [.. modes] : ["ReadWriteOnce"],
+                StorageClassName = volume.Spec.StorageClassName,
+                VolumeMode = volume.Spec.VolumeMode,
+                Resources = new V1VolumeResourceRequirements
+                {
+                    Requests = new Dictionary<string, ResourceQuantity> { ["storage"] = new ResourceQuantity(volume.Spec.Resources.Requests.Storage) },
+                },
+            },
+        };
+    }
 }
 
 public static class OwnerReferences
@@ -164,6 +175,12 @@ public static class OwnerReferences
         Controller = true,
         BlockOwnerDeletion = true,
     };
+
+    /// <summary>An owner reference to a different Singleton (same kind, other UID).</summary>
+    public static bool IsOtherSingleton(V1OwnerReference reference, V1Singleton singleton) =>
+        reference.Kind == SingletonConstants.Kind
+        && reference.ApiVersion?.StartsWith(SingletonConstants.Group + "/", StringComparison.Ordinal) == true
+        && reference.Uid != singleton.Metadata.Uid;
 
     public static V1OwnerReference Owner(V1Singleton singleton) => new()
     {

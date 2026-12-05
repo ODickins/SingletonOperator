@@ -8,8 +8,6 @@ public static class SingletonConstants
     public const string Plural = "singletons";
     public const string ApiVersion = Group + "/" + Version;
 
-    public const string DefaultVolumeName = "data";
-
     /// <summary>
     /// resource.Quantity syntax without a sign: digits with optional fraction, then a binary SI
     /// (Ki..Ei), decimal SI (n,u,m,k,M,G,T,P,E) or decimal exponent suffix.

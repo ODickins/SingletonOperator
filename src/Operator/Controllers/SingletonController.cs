@@ -86,8 +86,17 @@ public sealed partial class SingletonController(
         }
     }
 
-    private async Task<ReconciliationResult<V1Singleton>> ReconcileCoreAsync(V1Singleton singleton, CancellationToken cancellationToken)
+    private async Task<ReconciliationResult<V1Singleton>> ReconcileCoreAsync(V1Singleton stored, CancellationToken cancellationToken)
     {
+        // A Singleton still using the removed spec.storage is reconciled as its translation.
+        var singleton = LegacyStorage.Effective(stored);
+        if (LegacyStorage.IsUsed(stored))
+        {
+            await PublishAsync(singleton, "StorageFieldRemoved",
+                "spec.storage is deprecated: move it to volumeClaimTemplates, volumeMounts and persistentVolumeClaimRetentionPolicy (see the README).",
+                EventType.Warning, cancellationToken);
+        }
+
         var name = singleton.Name();
         var ns = singleton.Namespace();
 
@@ -101,10 +110,11 @@ public sealed partial class SingletonController(
         }
 
         var podState = SingletonReconciler.ObservePod(singleton, pod);
+        var unreferenced = await ObserveUnreferencedClaimsAsync(singleton, podState, cancellationToken);
         var nodeState = await ObserveNodeAsync(pod, cancellationToken);
 
         // Decide.
-        var action = SingletonReconciler.Decide(singleton, podState, claims, nodeState, recoveryDefaults, clock.GetUtcNow().UtcDateTime);
+        var action = SingletonReconciler.Decide(singleton, podState, claims, unreferenced, nodeState, recoveryDefaults, clock.GetUtcNow().UtcDateTime);
         var actionName = action.Value?.GetType().Name ?? "none";
         LogDecision(name, ns, actionName);
 
@@ -125,7 +135,7 @@ public sealed partial class SingletonController(
             Rejected r => await RecordRejectionAsync(singleton, r, cancellationToken),
         };
 
-        return ReconciliationResult<V1Singleton>.Success(singleton, requeue);
+        return ReconciliationResult<V1Singleton>.Success(stored, requeue);
     }
 
     /// <summary>
@@ -187,8 +197,8 @@ public sealed partial class SingletonController(
                     await SetOwnershipAsync(singleton, o, ct);
                     await PublishAsync(singleton, o.Owned ? "ClaimOwned" : "ClaimReleased",
                         o.Owned
-                            ? $"PersistentVolumeClaim {o.Claim.Name()} will be deleted with the Singleton (retainOnDelete=false)"
-                            : $"PersistentVolumeClaim {o.Claim.Name()} will be kept when the Singleton is deleted (retainOnDelete=true)",
+                            ? $"PersistentVolumeClaim {o.Claim.Name()} will be deleted with the Singleton (whenDeleted: Delete)"
+                            : $"PersistentVolumeClaim {o.Claim.Name()} will be kept when the Singleton is deleted (whenDeleted: Retain)",
                         EventType.Normal, ct);
                     return new Applied();
 
@@ -257,10 +267,36 @@ public sealed partial class SingletonController(
             cancellationToken: ct);
     }
 
+    /// <summary>
+    /// Claims labelled for this Singleton that no current template refers to. Only needed to
+    /// release them under Retain, once the pod is settled; best-effort, like the node read.
+    /// </summary>
+    private async Task<IReadOnlyList<V1PersistentVolumeClaim>> ObserveUnreferencedClaimsAsync(V1Singleton singleton, PodState pod, CancellationToken ct)
+    {
+        if (!PvcBuilder.RetainOnDelete(singleton) || pod.Value is not PodRunning)
+        {
+            return [];
+        }
+
+        var name = singleton.Name();
+        try
+        {
+            var referenced = PodBuilder.Volumes(singleton).Select(v => PvcBuilder.ClaimName(name, v)).ToHashSet(StringComparer.Ordinal);
+            var labelled = await client.ListAsync<V1PersistentVolumeClaim>(singleton.Namespace(), $"{SingletonConstants.SingletonLabel}={name}", cancellationToken: ct);
+            return [.. labelled.Where(c => !referenced.Contains(c.Name()))];
+        }
+        catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
+        {
+            LogClaimListFailed(e, name, singleton.Namespace());
+            return [];
+        }
+    }
+
     private async Task SetOwnershipAsync(V1Singleton singleton, SetPvcOwnership o, CancellationToken ct)
     {
+        // Also drops a reference to another Singleton left on a claim handed over from it.
         var refs = (o.Claim.Metadata.OwnerReferences ?? [])
-            .Where(r => r.Uid != singleton.Uid())
+            .Where(r => r.Uid != singleton.Uid() && !OwnerReferences.IsOtherSingleton(r, singleton))
             .ToList();
         if (o.Owned)
         {
@@ -281,7 +317,7 @@ public sealed partial class SingletonController(
     private async Task<TimeSpan> RecordAsync(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, ReconcileAction action, CancellationToken ct)
     {
         var now = clock.GetUtcNow().UtcDateTime;
-        var written = await WriteStatusAsync(singleton, s => StatusCalculator.Compute(s, pod, claims, action, now), ct);
+        var written = await WriteStatusAsync(singleton, s => StatusCalculator.Compute(LegacyStorage.Effective(s), pod, claims, action, now), ct);
         if (action.Value is DeletePod { Reason: DeleteReason.Terminated } && written is { BackoffUntil: { } until })
         {
             // Once per back-off step, when it starts; waiting reconciles stay quiet.
@@ -400,6 +436,9 @@ public sealed partial class SingletonController(
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Could not read node {Node}; node-loss handling skipped for this reconcile")]
     private partial void LogNodeReadFailed(Exception e, string node);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to list the claims of Singleton {Name} in {Namespace}; unreferenced claims are not released this time")]
+    private partial void LogClaimListFailed(Exception e, string name, string @namespace);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to publish event {Reason}")]
     private partial void LogEventFailed(Exception e, string reason);

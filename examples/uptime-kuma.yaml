@@ -9,12 +9,17 @@ kind: Singleton
 metadata:
   name: uptime-kuma
 spec:
-  storage:
-    - name: data
-      size: 2Gi
-      mountPath: /app/data
-      # The claim (uptime-kuma-data) outlives the Singleton; delete it by hand to drop the data.
-      retainOnDelete: true
+  # The claim (uptime-kuma-data) outlives the Singleton; delete it by hand to drop the data.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
   template:
     metadata:
       labels:
@@ -39,6 +44,9 @@ spec:
               port: http
             initialDelaySeconds: 60
             periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
           resources:
             requests:
               cpu: 50m

@@ -49,7 +49,7 @@ public sealed class PodBuilderTests
     }
 
     [Fact]
-    public void Storage_volume_and_mount_are_injected_into_every_container()
+    public void Claim_volume_is_added_and_the_templates_mounts_are_kept_as_written()
     {
         var s = WithStorage();
         s.Spec.Template.Spec.Containers.Add(new V1Container { Name = "sidecar", Image = "busybox" });
@@ -58,33 +58,44 @@ public sealed class PodBuilderTests
 
         var volume = pod.Spec.Volumes.Should().ContainSingle(v => v.Name == "data").Subject;
         volume.PersistentVolumeClaim.ClaimName.Should().Be("kuma-data");
-        pod.Spec.Containers.Should().AllSatisfy(c =>
-            c.VolumeMounts.Should().ContainSingle(m => m.Name == "data" && m.MountPath == "/app/data"));
+        pod.Spec.Containers[0].VolumeMounts.Should().ContainSingle(m => m.Name == "data" && m.MountPath == "/app/data");
+        // Like a StatefulSet: a container without a volumeMount does not see the claim.
+        pod.Spec.Containers[1].VolumeMounts.Should().BeNullOrEmpty();
     }
 
     [Fact]
-    public void Storage_mount_is_injected_into_init_containers()
+    public void Init_containers_mount_the_claim_through_their_own_volumeMounts()
     {
         var s = WithStorage();
-        s.Spec.Template.Spec.InitContainers = [new V1Container { Name = "init", Image = "busybox" }];
+        s.Spec.Template.Spec.InitContainers =
+        [
+            new V1Container { Name = "init", Image = "busybox", VolumeMounts = [new V1VolumeMount { Name = "data", MountPath = "/seed" }] },
+        ];
 
         var pod = PodBuilder.Build(s);
 
         pod.Spec.InitContainers.Should().ContainSingle().Which.VolumeMounts
-            .Should().ContainSingle(m => m.Name == "data" && m.MountPath == "/app/data");
+            .Should().ContainSingle(m => m.Name == "data" && m.MountPath == "/seed");
     }
 
     [Fact]
-    public void Injected_volume_replaces_a_template_volume_with_the_same_name()
+    public void Claim_volume_replaces_a_template_volume_with_the_same_name()
     {
         var s = WithStorage();
         s.Spec.Template.Spec.Volumes = [new V1Volume { Name = "data", EmptyDir = new V1EmptyDirVolumeSource() }];
-        s.Spec.Template.Spec.Containers[0].VolumeMounts = [new V1VolumeMount { Name = "data", MountPath = "/old" }];
 
         var pod = PodBuilder.Build(s);
 
         pod.Spec.Volumes.Should().ContainSingle().Which.PersistentVolumeClaim.Should().NotBeNull();
         pod.Spec.Containers[0].VolumeMounts.Should().ContainSingle().Which.MountPath.Should().Be("/app/data");
+    }
+
+    [Fact]
+    public void Claim_name_override_is_used_by_the_pod_volume()
+    {
+        var s = Singleton(x => AddVolume(x, Vct("data", "2Gi", claimName: "data-web-0"), "/app/data"));
+
+        PodBuilder.Build(s).Spec.Volumes.Should().ContainSingle().Which.PersistentVolumeClaim.ClaimName.Should().Be("data-web-0");
     }
 
     [Fact]
@@ -96,7 +107,7 @@ public sealed class PodBuilderTests
 
         s.Spec.Template.Spec.Volumes.Should().BeNull();
         s.Spec.Template.Spec.RestartPolicy.Should().BeNull();
-        s.Spec.Template.Spec.Containers[0].VolumeMounts.Should().BeNull();
+        s.Spec.Template.Spec.Containers[0].VolumeMounts.Should().ContainSingle();
     }
 
     [Fact]
@@ -129,7 +140,7 @@ public sealed class PodBuilderTests
         c.ReadinessProbe = new V1Probe { HttpGet = new V1HTTPGetAction { Path = "/", Port = "http" } };
         c.LivenessProbe = new V1Probe { TcpSocket = new V1TCPSocketAction { Port = 3001 } };
 
-        PodBuilder.TemplateHash(s).Should().Be("2bf7dcfdbd2f9ed4fde7");
+        PodBuilder.TemplateHash(s).Should().Be("9e80d71513c06e9a6fa1");
     }
 
     [Fact]
@@ -167,7 +178,7 @@ public sealed class PodBuilderTests
     [Fact]
     public void Hash_ignores_storage_retention()
     {
-        // retainOnDelete only affects the claim's owner reference, never the pod.
+        // the retention policy only affects the claim's owner reference, never the pod.
         PodBuilder.TemplateHash(WithStorage(retain: true)).Should().Be(PodBuilder.TemplateHash(WithStorage(retain: false)));
     }
 
@@ -176,21 +187,26 @@ public sealed class PodBuilderTests
     {
         // Size and class only matter when the claim is created; changing them must not restart the pod.
         var before = PodBuilder.TemplateHash(WithStorage());
-        var after = PodBuilder.TemplateHash(Singleton(s => s.Spec.Storage =
-        [
-            new() { Name = "data", Size = "20Gi", StorageClassName = "fast", MountPath = "/app/data", RetainOnDelete = false },
-        ]));
+        var after = PodBuilder.TemplateHash(Singleton(s =>
+        {
+            var volume = Vct("data", "20Gi", storageClassName: "fast");
+            volume.Metadata.Labels = new Dictionary<string, string> { ["tier"] = "gold" };
+            volume.Spec.AccessModes = ["ReadWriteOncePod"];
+            AddVolume(s, volume, "/app/data");
+            SetRetain(s, retain: false);
+        }));
 
         after.Should().Be(before);
     }
 
     [Fact]
-    public void Hash_changes_with_mount_path_or_volume_name()
+    public void Hash_changes_with_mount_path_volume_name_or_claim_name()
     {
         var before = PodBuilder.TemplateHash(WithStorage());
 
-        PodBuilder.TemplateHash(Singleton(s => s.Spec.Storage = [new() { Name = "data", Size = "2Gi", MountPath = "/other" }])).Should().NotBe(before);
-        PodBuilder.TemplateHash(Singleton(s => s.Spec.Storage = [new() { Name = "state", Size = "2Gi", MountPath = "/app/data" }])).Should().NotBe(before);
+        PodBuilder.TemplateHash(Singleton(s => AddVolume(s, Vct("data", "2Gi"), "/other"))).Should().NotBe(before);
+        PodBuilder.TemplateHash(Singleton(s => AddVolume(s, Vct("state", "2Gi"), "/app/data"))).Should().NotBe(before);
+        PodBuilder.TemplateHash(Singleton(s => AddVolume(s, Vct("data", "2Gi", claimName: "data-kuma-0"), "/app/data"))).Should().NotBe(before);
     }
 
     [Fact]

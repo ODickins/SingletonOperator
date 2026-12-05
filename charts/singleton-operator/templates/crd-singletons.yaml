@@ -61,32 +61,45 @@ spec:
                     nullable: true
                     type: integer
                 type: object
+              persistentVolumeClaimRetentionPolicy:
+                description: 'What happens to the claims when the Singleton is deleted, as in a StatefulSet. Defaults to whenDeleted: Retain.'
+                nullable: true
+                properties:
+                  whenDeleted:
+                    description: Retain keeps the claims when the Singleton is deleted; Delete removes them with it. Defaults to Retain.
+                    enum:
+                    - Retain
+                    - Delete
+                    nullable: true
+                    type: string
+                  whenScaled:
+                    description: "Accepted so a StatefulSet's policy can be pasted in unchanged. It has no effect: a Singleton never scales."
+                    enum:
+                    - Retain
+                    - Delete
+                    nullable: true
+                    type: string
+                type: object
               storage:
-                description: Persistent volumes. The operator creates one claim per entry, named <singleton>-<name>, and mounts it into every container and init container.
+                description: 'Removed: use volumeClaimTemplates and persistentVolumeClaimRetentionPolicy. Still honoured for Singletons created before the change (with a Warning event); new Singletons cannot set it.'
                 items:
                   properties:
                     mountPath:
-                      description: Absolute path where the volume is mounted in every container and init container. No trailing slash, no empty segments.
                       maxLength: 256
                       minLength: 1
+                      nullable: true
                       pattern: ^(/[^/]+)+$
                       type: string
                     name:
-                      description: Name of the pod volume; the claim is named <singleton>-<name>. Changing it means a new, empty claim.
-                      maxLength: 63
-                      minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     retainOnDelete:
-                      default: true
-                      description: Keep the claim when the Singleton is deleted. Defaults to true.
+                      nullable: true
                       type: boolean
                     size:
-                      description: Requested size of the claim, e.g. 2Gi. Changing it later neither resizes the claim nor restarts the pod; the StorageBound condition reports the difference.
+                      nullable: true
                       pattern: ^(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE][+-]?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                       type: string
                     storageClassName:
-                      description: Storage class for the claim. Omit to use the cluster default. Only used when the claim is created.
                       nullable: true
                       type: string
                   required:
@@ -94,15 +107,11 @@ spec:
                   - name
                   - size
                   type: object
-                maxItems: 16
                 nullable: true
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
-                x-kubernetes-validations:
-                - message: every storage entry needs its own mountPath
-                  rule: self.all(a, self.filter(b, b.mountPath == a.mountPath).size() == 1)
               template:
                 description: Template for the single pod. restartPolicy is forced to Always.
                 properties:
@@ -3362,6 +3371,107 @@ spec:
                         type: array
                     type: object
                 type: object
+              volumeClaimTemplates:
+                description: Claim templates, as in a StatefulSet. The operator creates one PersistentVolumeClaim per entry (named <singleton>-<metadata.name> unless claimName is set) and adds a pod volume called metadata.name that refers to it. Mount it with volumeMounts in spec.template, exactly as with a StatefulSet.
+                items:
+                  properties:
+                    apiVersion:
+                      description: Accepted so a StatefulSet's template can be pasted in unchanged; ignored.
+                      nullable: true
+                      type: string
+                    claimName:
+                      description: Name of the claim. Defaults to <singleton>-<metadata.name>. Set it to take over an existing claim, for example data-web-0 left behind by StatefulSet web; label that claim odickins.github.io/singleton=<singleton> to hand it over. Changing it points the pod at a different claim and recreates the pod.
+                      maxLength: 253
+                      minLength: 1
+                      nullable: true
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    kind:
+                      description: Accepted so a StatefulSet's template can be pasted in unchanged; ignored.
+                      nullable: true
+                      type: string
+                    metadata:
+                      description: Name of the template. The pod volume gets this name; refer to it from volumeMounts.
+                      properties:
+                        annotations:
+                          additionalProperties:
+                            type: string
+                          description: Annotations for the claim, set when it is created.
+                          nullable: true
+                          type: object
+                        creationTimestamp:
+                          description: 'Accepted so an exported StatefulSet template (creationTimestamp: null) can be pasted in; ignored.'
+                          nullable: true
+                          type: string
+                        labels:
+                          additionalProperties:
+                            type: string
+                          description: Labels for the claim, set when it is created.
+                          nullable: true
+                          type: object
+                        name:
+                          description: Name of the template and of the pod volume. Changing it means a new, empty claim unless claimName is set.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    spec:
+                      description: 'Spec of the claim. Only used when the claim is created: the operator never edits an existing claim.'
+                      properties:
+                        accessModes:
+                          description: Access modes of the claim. Defaults to [ReadWriteOnce].
+                          items:
+                            type: string
+                          maxItems: 4
+                          nullable: true
+                          type: array
+                          x-kubernetes-validations:
+                          - message: accessModes may only contain ReadWriteOnce, ReadOnlyMany, ReadWriteMany and ReadWriteOncePod
+                            rule: self.all(m, m in ['ReadWriteOnce', 'ReadOnlyMany', 'ReadWriteMany', 'ReadWriteOncePod'])
+                        resources:
+                          description: Requested resources. Only requests.storage is used.
+                          properties:
+                            requests:
+                              properties:
+                                storage:
+                                  description: Requested size of the claim, e.g. 2Gi. Changing it later neither resizes the claim nor restarts the pod; the StorageBound condition reports the difference.
+                                  pattern: ^(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE][+-]?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                  type: string
+                              required:
+                              - storage
+                              type: object
+                          required:
+                          - requests
+                          type: object
+                        storageClassName:
+                          description: Storage class for the claim. Omit to use the cluster default. A class cannot change after the claim is created.
+                          nullable: true
+                          type: string
+                        volumeMode:
+                          description: Filesystem (the default) or Block.
+                          enum:
+                          - Filesystem
+                          - Block
+                          nullable: true
+                          type: string
+                      required:
+                      - resources
+                      type: object
+                  required:
+                  - metadata
+                  - spec
+                  type: object
+                maxItems: 16
+                nullable: true
+                type: array
+                x-kubernetes-validations:
+                - message: every volumeClaimTemplates entry needs its own metadata.name
+                  rule: self.all(a, self.exists_one(b, b.metadata.name == a.metadata.name))
+                - message: every volumeClaimTemplates entry needs its own claimName
+                  rule: self.all(a, !has(a.claimName) || self.exists_one(b, has(b.claimName) && b.claimName == a.claimName))
             required:
             - template
             type: object

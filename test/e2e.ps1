@@ -110,9 +110,12 @@ function Wait-SingletonRunning([string] $Name, [int] $TimeoutSeconds = 180) {
     }
 }
 
-function New-SingletonManifest([string] $Name, [string] $Message = 'v1', [bool] $Retain = $true, [int] $Grace = 8, [switch] $ExtraVolume) {
-    $retainText = $Retain.ToString().ToLowerInvariant()
-    $extra = if ($ExtraVolume) { "`n    - name: cache`n      size: 32Mi`n      mountPath: /cache`n      retainOnDelete: $retainText" } else { '' }
+function New-SingletonManifest([string] $Name, [string] $Message = 'v1', [bool] $Retain = $true, [int] $Grace = 8, [switch] $ExtraVolume, [string] $ClaimName) {
+    $whenDeleted = if ($Retain) { 'Retain' } else { 'Delete' }
+    # StatefulSet shape: claim templates at spec level, volumeMounts in the pod template.
+    $extraClaim = if ($ExtraVolume) { "`n    - metadata:`n        name: cache`n      spec:`n        accessModes: [ReadWriteOnce]`n        resources:`n          requests:`n            storage: 32Mi" } else { '' }
+    $extraMount = if ($ExtraVolume) { "`n            - name: cache`n              mountPath: /cache" } else { '' }
+    $claimNameLine = if ($ClaimName) { "`n      claimName: $ClaimName" } else { '' }
     # The container ignores SIGTERM, so every pod takes the full grace period to terminate.
     # That makes any overlap between old and new pod observable.
     @"
@@ -122,11 +125,17 @@ metadata:
   name: $Name
   namespace: $TestNs
 spec:
-  storage:
-    - name: data
-      size: 64Mi
-      mountPath: /data
-      retainOnDelete: $retainText$extra
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: $whenDeleted
+    whenScaled: Retain
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 64Mi$claimNameLine$extraClaim
   template:
     metadata:
       labels:
@@ -140,6 +149,9 @@ spec:
             - name: MESSAGE
               value: "$Message"
           command: ["sh", "-c", "trap '' TERM; echo `$MESSAGE > /data/message; while true; do sleep 1; done"]
+          volumeMounts:
+            - name: data
+              mountPath: /data$extraMount
           resources:
             requests: { cpu: 5m, memory: 8Mi }
             limits: { memory: 32Mi }
@@ -229,7 +241,7 @@ try {
         Wait-Until -Description 'PVC web-data Bound' -Condition { (kc get pvc web-data -n $TestNs -o 'jsonpath={.status.phase}') -eq 'Bound' }
         $pvcOwners = kc get pvc web-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences}'
         Assert-True ([string]::IsNullOrEmpty($pvcOwners)) 'retained PVC must not have an owner reference'
-        # A second storage entry: its own claim, mounted next to the first.
+        # A second claim template: its own claim, mounted next to the first.
         Wait-Until -Description 'PVC web-cache Bound' -Condition { (kc get pvc web-cache -n $TestNs -o 'jsonpath={.status.phase}') -eq 'Bound' }
         $mounts = @($pods[0].spec.containers[0].volumeMounts | ForEach-Object { "$($_.name)=$($_.mountPath)" })
         Assert-True ($mounts -contains 'data=/data' -and $mounts -contains 'cache=/cache') "mounts: $($mounts -join ', ')"
@@ -364,19 +376,85 @@ spec:
         kc delete pod bystander -n $TestNs --wait=false | Out-Null
     }
 
-    Invoke-Test 'validation: bad storage size, mountPath and volume names are rejected' {
-        $bad = (New-SingletonManifest -Name 'badsize') -replace 'size: 64Mi', 'size: 1.2.3Gi'
+    Invoke-Test 'validation: bad claim templates are rejected' {
+        $bad = (New-SingletonManifest -Name 'badsize') -replace 'storage: 64Mi', 'storage: 1.2.3Gi'
         $result = Invoke-AllowFailure { $bad | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0) "Singleton with size 1.2.3Gi was accepted: $($result.Output)"
-        $dup = (New-SingletonManifest -Name 'dupmount' -ExtraVolume) -replace 'mountPath: /cache', 'mountPath: /data'
+        Assert-True ($result.ExitCode -ne 0) "Singleton with storage 1.2.3Gi was accepted: $($result.Output)"
+        $dup = (New-SingletonManifest -Name 'dupname' -ExtraVolume) -replace 'name: cache', 'name: data'
         $result = Invoke-AllowFailure { $dup | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'mountPath') "two storage entries with one mountPath were accepted: $($result.Output)"
-        $slash = (New-SingletonManifest -Name 'slash') -replace 'mountPath: /data', 'mountPath: /data/'
-        $result = Invoke-AllowFailure { $slash | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0) "mountPath with a trailing slash was accepted: $($result.Output)"
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'metadata.name') "two claim templates with one name were accepted: $($result.Output)"
+        $mode = (New-SingletonManifest -Name 'badmode') -replace 'accessModes: \[ReadWriteOnce\]', 'accessModes: [ReadWriteSometimes]'
+        $result = Invoke-AllowFailure { $mode | kubectl --context $Context apply -f - }
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'accessModes') "unknown access mode was accepted: $($result.Output)"
+        $shared = New-SingletonManifest -Name 'dupclaim' -ExtraVolume -ClaimName 'dupclaim-cache'
+        $result = Invoke-AllowFailure { $shared | kubectl --context $Context apply -f - }
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'same claim name') "two templates on one claim were accepted: $($result.Output)"
         $clash = (New-SingletonManifest -Name 'clash') -replace '      containers:', "      volumes:`n        - name: data`n          emptyDir: {}`n      containers:"
         $result = Invoke-AllowFailure { $clash | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'would replace') "storage name matching a template volume was accepted: $($result.Output)"
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'adds that volume') "claim template name matching a template volume was accepted: $($result.Output)"
+    }
+
+    Invoke-Test 'takeover: claimName adopts a StatefulSet-style claim once labelled, data intact' {
+        # Stand-in for a claim a deleted StatefulSet "legacy" left behind, with data on it.
+        @"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-legacy-0
+  namespace: $TestNs
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: legacy-writer
+  namespace: $TestNs
+spec:
+  restartPolicy: Never
+  containers:
+    - name: w
+      image: busybox:1.37
+      command: ["sh", "-c", "echo from-statefulset > /data/marker"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: data-legacy-0
+"@ | kc apply -f - | Out-Host
+        try {
+            Wait-Until -Description 'writer pod Succeeded' -TimeoutSeconds 120 -Condition {
+                (kc get pod legacy-writer -n $TestNs -o 'jsonpath={.status.phase}') -eq 'Succeeded'
+            }
+            kc delete pod legacy-writer -n $TestNs --wait=true | Out-Null
+
+            Apply (New-SingletonManifest -Name 'legacy' -Grace 1 -ClaimName 'data-legacy-0')
+            Wait-Until -Description 'unlabelled claim reported as a conflict' -Condition {
+                $ready = (Get-Json @('get', 'sgl', 'legacy', '-n', $TestNs)).status.conditions | Where-Object { $_.type -eq 'Ready' }
+                $ready.reason -eq 'ClaimNameConflict' -and $ready.message -match 'odickins.github.io/singleton=legacy'
+            }
+            Assert-True ((Get-SingletonPods 'legacy').Count -eq 0) 'a pod was started on a claim the Singleton does not manage'
+
+            kc label pvc data-legacy-0 -n $TestNs 'odickins.github.io/singleton=legacy' | Out-Null
+            Wait-SingletonRunning 'legacy'
+            $pod = (Get-SingletonPods 'legacy')[0]
+            $claim = ($pod.spec.volumes | Where-Object { $_.name -eq 'data' }).persistentVolumeClaim.claimName
+            Assert-True ($claim -eq 'data-legacy-0') "pod mounts claim '$claim'"
+            $marker = kc exec legacy -n $TestNs -c main '--' cat /data/marker
+            Assert-True ($marker -eq 'from-statefulset') "data on the taken-over claim: '$marker'"
+            $claims = @((Get-Json @('get', 'pvc', '-n', $TestNs)).items | ForEach-Object { $_.metadata.name })
+            Assert-True ($claims -notcontains 'legacy-data') 'a default-named claim was created as well'
+        }
+        finally {
+            kc delete sgl legacy -n $TestNs --ignore-not-found --wait=true | Out-Null
+            kc delete pod legacy-writer -n $TestNs --ignore-not-found --wait=false | Out-Null
+            kc delete pvc data-legacy-0 -n $TestNs --ignore-not-found --wait=false | Out-Null
+        }
     }
 
     Invoke-Test 'crash loop: failing pods are replaced with back-off' {
@@ -431,34 +509,60 @@ spec:
         kc rollout status deploy/$Release -n $OperatorNs --timeout=120s | Out-Host
     }
 
-    Invoke-Test 'delete Singleton: pod removed, PVC retained (retainOnDelete=true)' {
+    Invoke-Test 'delete Singleton: pod removed, PVC retained (whenDeleted: Retain)' {
         kc delete sgl web -n $TestNs --wait=true | Out-Host
         Wait-Until -Description 'pod web gone' -TimeoutSeconds 120 -Condition { (Get-SingletonPods 'web').Count -eq 0 }
         $pvc = kc get pvc web-data -n $TestNs -o 'jsonpath={.metadata.name}'
         Assert-True ($pvc -eq 'web-data') 'retained PVC was deleted'
     }
 
-    Invoke-Test 'delete Singleton: PVC removed with retainOnDelete=false' {
+    Invoke-Test 'delete Singleton: PVC removed with whenDeleted: Delete' {
         Apply (New-SingletonManifest -Name 'scratch' -Retain $false -Grace 1)
         Wait-SingletonRunning 'scratch'
         $owner = kc get pvc scratch-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences[0].kind}'
         Assert-True ($owner -eq 'Singleton') "PVC owner reference kind is '$owner'"
-        # Flipping retainOnDelete releases and re-adopts the claim, without touching the pod.
+        # Flipping whenDeleted releases and re-adopts the claim, without touching the pod.
         $podUid = (Get-SingletonPods 'scratch')[0].metadata.uid
-        kc patch sgl scratch -n $TestNs --type json -p '[{"op":"replace","path":"/spec/storage/0/retainOnDelete","value":true}]' | Out-Null
+        kc patch sgl scratch -n $TestNs --type json -p '[{"op":"replace","path":"/spec/persistentVolumeClaimRetentionPolicy/whenDeleted","value":"Retain"}]' | Out-Null
         Wait-Until -Description 'claim released' -Condition {
             [string]::IsNullOrEmpty((kc get pvc scratch-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences}'))
         }
-        kc patch sgl scratch -n $TestNs --type json -p '[{"op":"replace","path":"/spec/storage/0/retainOnDelete","value":false}]' | Out-Null
+        kc patch sgl scratch -n $TestNs --type json -p '[{"op":"replace","path":"/spec/persistentVolumeClaimRetentionPolicy/whenDeleted","value":"Delete"}]' | Out-Null
         Wait-Until -Description 'claim adopted again' -Condition {
             (kc get pvc scratch-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences[0].kind}') -eq 'Singleton'
         }
-        Assert-True ((Get-SingletonPods 'scratch')[0].metadata.uid -eq $podUid) 'retainOnDelete flip restarted the pod'
+        Assert-True ((Get-SingletonPods 'scratch')[0].metadata.uid -eq $podUid) 'whenDeleted flip restarted the pod'
         kc delete sgl scratch -n $TestNs --wait=true | Out-Host
         Wait-Until -Description 'pod and PVC garbage-collected' -TimeoutSeconds 120 -Condition {
             $claims = @((Get-Json @('get', 'pvc', '-n', $TestNs)).items | ForEach-Object { $_.metadata.name })
             (Get-SingletonPods 'scratch').Count -eq 0 -and $claims -notcontains 'scratch-data'
         }
+    }
+
+    Invoke-Test 'retain: a claim left behind by a renamed template is released too' {
+        Apply (New-SingletonManifest -Name 'renamed' -Retain $false -Grace 1)
+        Wait-SingletonRunning 'renamed'
+        $rename = '[{"op":"replace","path":"/spec/volumeClaimTemplates/0/metadata/name","value":"state"},' +
+            '{"op":"replace","path":"/spec/template/spec/containers/0/volumeMounts/0/name","value":"state"}]'
+        kc patch sgl renamed -n $TestNs --type json -p $rename | Out-Null
+        Wait-Until -Description 'pod recreated on renamed-state' -TimeoutSeconds 120 -Condition {
+            $pods = Get-SingletonPods 'renamed'
+            $pods.Count -eq 1 -and -not $pods[0].metadata.deletionTimestamp -and
+                ($pods[0].spec.volumes | Where-Object { $_.persistentVolumeClaim.claimName -eq 'renamed-state' }) -and
+                ($pods[0].status.conditions | Where-Object { $_.type -eq 'Ready' -and $_.status -eq 'True' })
+        }
+        $owner = kc get pvc renamed-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences[0].kind}'
+        Assert-True ($owner -eq 'Singleton') "old claim owner reference kind is '$owner' before the flip"
+        kc patch sgl renamed -n $TestNs --type merge -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenDeleted":"Retain"}}}' | Out-Null
+        Wait-Until -Description 'both claims released' -Condition {
+            [string]::IsNullOrEmpty((kc get pvc renamed-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences}')) -and
+                [string]::IsNullOrEmpty((kc get pvc renamed-state -n $TestNs -o 'jsonpath={.metadata.ownerReferences}'))
+        }
+        kc delete sgl renamed -n $TestNs --wait=true | Out-Host
+        Wait-Until -Description 'pod renamed gone' -TimeoutSeconds 120 -Condition { (Get-SingletonPods 'renamed').Count -eq 0 }
+        $claims = @((Get-Json @('get', 'pvc', '-n', $TestNs)).items | ForEach-Object { $_.metadata.name })
+        Assert-True ($claims -contains 'renamed-data' -and $claims -contains 'renamed-state') "claims after delete: $($claims -join ', ')"
+        kc delete pvc renamed-data renamed-state -n $TestNs --wait=false | Out-Null
     }
 
     Invoke-Test 'orphan delete: pod survives and is detached by the garbage collector' {
