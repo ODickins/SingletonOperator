@@ -1,0 +1,31 @@
+{{- if .Values.rbac.aggregateToUserRoles }}
+# Let namespace users manage Singletons through the built-in roles: whoever has "edit"/"admin" in a
+# namespace can create Singletons there, "view" can read them. No extra RoleBindings needed.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "singleton-operator.fullname" . }}-edit
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+rules:
+  - apiGroups: ["odickins.github.io"]
+    resources: ["singletons"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
+  - apiGroups: ["odickins.github.io"]
+    resources: ["singletons/status"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "singleton-operator.fullname" . }}-view
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+rules:
+  - apiGroups: ["odickins.github.io"]
+    resources: ["singletons", "singletons/status"]
+    verbs: ["get", "list", "watch"]
+{{- end }}

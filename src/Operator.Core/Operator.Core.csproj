@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>SingletonOperator.Core</RootNamespace>
+    <AssemblyName>SingletonOperator.Core</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="KubeOps.Abstractions" />
+    <PackageReference Include="KubernetesClient" />
+  </ItemGroup>
+</Project>

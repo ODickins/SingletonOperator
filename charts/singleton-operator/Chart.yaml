@@ -1,0 +1,11 @@
+apiVersion: v2
+name: singleton-operator
+description: Kubernetes operator for the Singleton workload kind (odickins.github.io/v1) - exactly one named pod, at most one at a time.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.30.0-0"
+keywords:
+  - operator
+  - singleton
+  - workload

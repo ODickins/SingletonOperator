@@ -1,0 +1,58 @@
+{{- if .Values.rbac.create }}
+# Cluster-wide rules are generated from the controller's [EntityRbac]/[GenericRbac] attributes
+# by build/generate-crds.ps1 (files/clusterrole-rules.yaml). Least privilege: no secrets, no
+# deletecollection, no access to other workload kinds.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "singleton-operator.fullname" . }}
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+rules:
+  {{- $rules := .Files.Get "files/clusterrole-rules.yaml" | fromYamlArray }}
+  {{- toYaml $rules | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "singleton-operator.fullname" . }}
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "singleton-operator.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "singleton-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Leader election: a Lease in the release namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "singleton-operator.fullname" . }}-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "singleton-operator.fullname" . }}-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "singleton-operator.fullname" . }}-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "singleton-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

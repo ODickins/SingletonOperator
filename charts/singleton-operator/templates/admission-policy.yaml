@@ -1,0 +1,213 @@
+{{- if .Values.admissionPolicy.enabled }}
+{{- $fullname := include "singleton-operator.fullname" . }}
+# Singletons: the operator owns pod restarts, so the pod must never run to completion.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-singleton-spec
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["odickins.github.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["singletons"]
+  # Only creates and spec changes are checked. Metadata-only updates (labels, finalizer removal by
+  # the garbage collector) must keep working for Singletons created before the policy existed.
+  matchConditions:
+    - name: create-or-spec-change
+      expression: "request.operation == 'CREATE' || oldObject == null || object.spec != oldObject.spec"
+  validations:
+    - expression: >-
+        !has(object.spec.template.spec) ||
+        !has(object.spec.template.spec.restartPolicy) ||
+        object.spec.template.spec.restartPolicy == 'Always'
+      message: "spec.template.spec.restartPolicy must be Always or unset: a Singleton's pod is always restarted."
+      reason: Invalid
+    - expression: "object.metadata.name.size() <= 63"
+      message: "metadata.name must be at most 63 characters: it becomes the pod name and the odickins.github.io/singleton label value."
+      reason: Invalid
+    - expression: "!has(object.spec.storage) || object.spec.storage == null || object.spec.storage.size() == 0"
+      message: "spec.storage has been removed: use spec.volumeClaims (plus volumeMounts in spec.template) and spec.persistentVolumeClaimRetentionPolicy; see docs/declaring-a-singleton.md#migrating-from-specstorage."
+      reason: Invalid
+    - expression: "!has(object.spec.volumeClaims) || object.spec.volumeClaims.all(v, isQuantity(v.spec.resources.requests.storage) && quantity(v.spec.resources.requests.storage).isGreaterThan(quantity('0')))"
+      message: "every spec.volumeClaims[].spec.resources.requests.storage must be a positive Kubernetes quantity, e.g. 2Gi."
+      reason: Invalid
+    - expression: >-
+        !has(object.spec.volumeClaims) ||
+        object.spec.volumeClaims.all(a, object.spec.volumeClaims.exists_one(b,
+          (has(b.claimName) && b.claimName != null ? b.claimName : object.metadata.name + '-' + b.metadata.name) ==
+          (has(a.claimName) && a.claimName != null ? a.claimName : object.metadata.name + '-' + a.metadata.name)))
+      message: "two spec.volumeClaims entries resolve to the same claim name (claimName, or <singleton>-<metadata.name>): give each its own claim."
+      reason: Invalid
+    - expression: >-
+        !has(object.spec.volumeClaims) || !has(object.spec.template.spec) || !has(object.spec.template.spec.volumes) ||
+        object.spec.volumeClaims.all(s, !object.spec.template.spec.volumes.exists(v, v.name == s.metadata.name))
+      message: "a spec.volumeClaims[].metadata.name must not match a volume in spec.template.spec.volumes: the operator adds that volume itself."
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-singleton-spec
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-singleton-spec
+  validationActions: ["Deny"]
+---
+# Pods: only the operator may make a pod look like a Singleton's pod. For anyone else:
+#   - no creating a pod with the odickins.github.io/singleton label or an owner reference to a Singleton,
+#   - no adding, changing or removing that label,
+#   - no adding or removing Singleton owner references (the garbage collector may remove them:
+#     it does so when a Singleton is deleted with --cascade=orphan),
+#   - no changing the odickins.github.io/template-hash annotation,
+#   - no changing what the pod runs in place (containers, init containers, activeDeadlineSeconds;
+#     e.g. kubectl set image, or an in-place resize through pods/resize): the operator would not
+#     notice the drift, because it compares the hash annotation. Change spec.template on the
+#     Singleton instead. Other mutable fields stay open, so schedulers can remove schedulingGates
+#     and controllers can add tolerations. kubectl debug (pods/ephemeralcontainers) is not matched.
+# Kubelet status writes go to pods/status and are not matched.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-singleton-pods
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        # pods/resize carries the whole pod, so the containers rule below denies resizing in place.
+        resources: ["pods", "pods/resize"]
+  # Cheap pre-filters: the policy only evaluates pods that are, or claim to be, Singleton pods,
+  # and never the operator's own requests.
+  matchConditions:
+    - name: not-the-operator
+      expression: "request.userInfo.username != '{{ include "singleton-operator.serviceAccountUser" . }}'"
+    - name: singleton-related
+      expression: >-
+        (has(object.metadata.labels) && 'odickins.github.io/singleton' in object.metadata.labels) ||
+        (has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(r, r.kind == 'Singleton' && r.apiVersion.startsWith('odickins.github.io/'))) ||
+        (oldObject != null && has(oldObject.metadata.labels) && 'odickins.github.io/singleton' in oldObject.metadata.labels)
+  variables:
+    - name: newLabel
+      expression: >-
+        has(object.metadata.labels) && 'odickins.github.io/singleton' in object.metadata.labels
+          ? object.metadata.labels['odickins.github.io/singleton'] : '<none>'
+    - name: oldLabel
+      expression: >-
+        oldObject != null && has(oldObject.metadata.labels) && 'odickins.github.io/singleton' in oldObject.metadata.labels
+          ? oldObject.metadata.labels['odickins.github.io/singleton'] : '<none>'
+    - name: newOwners
+      expression: >-
+        has(object.metadata.ownerReferences)
+          ? object.metadata.ownerReferences.filter(r, r.kind == 'Singleton' && r.apiVersion.startsWith('odickins.github.io/')).map(r, r.uid) : []
+    - name: oldOwners
+      expression: >-
+        oldObject != null && has(oldObject.metadata.ownerReferences)
+          ? oldObject.metadata.ownerReferences.filter(r, r.kind == 'Singleton' && r.apiVersion.startsWith('odickins.github.io/')).map(r, r.uid) : []
+    - name: newHash
+      expression: >-
+        has(object.metadata.annotations) && 'odickins.github.io/template-hash' in object.metadata.annotations
+          ? object.metadata.annotations['odickins.github.io/template-hash'] : '<none>'
+    - name: oldHash
+      expression: >-
+        oldObject != null && has(oldObject.metadata.annotations) && 'odickins.github.io/template-hash' in oldObject.metadata.annotations
+          ? oldObject.metadata.annotations['odickins.github.io/template-hash'] : '<none>'
+  validations:
+    - expression: "variables.newLabel == variables.oldLabel"
+      messageExpression: >-
+        'only the singleton operator ({{ include "singleton-operator.serviceAccountUser" . }}) may set, change or remove the odickins.github.io/singleton label on pods, not ' + request.userInfo.username
+      reason: Forbidden
+    - expression: "variables.newOwners.all(uid, uid in variables.oldOwners)"
+      messageExpression: >-
+        'only the singleton operator ({{ include "singleton-operator.serviceAccountUser" . }}) may make a Singleton the owner of a pod, not ' + request.userInfo.username
+      reason: Forbidden
+    - expression: >-
+        variables.oldOwners.all(uid, uid in variables.newOwners) ||
+        request.userInfo.username in ['system:serviceaccount:kube-system:generic-garbage-collector', 'system:kube-controller-manager']
+      messageExpression: >-
+        'only the garbage collector may detach a pod from its Singleton, not ' + request.userInfo.username
+      reason: Forbidden
+    - expression: >-
+        oldObject == null || (
+          object.spec.containers == oldObject.spec.containers &&
+          has(object.spec.initContainers) == has(oldObject.spec.initContainers) &&
+          (!has(object.spec.initContainers) || object.spec.initContainers == oldObject.spec.initContainers) &&
+          has(object.spec.activeDeadlineSeconds) == has(oldObject.spec.activeDeadlineSeconds) &&
+          (!has(object.spec.activeDeadlineSeconds) || object.spec.activeDeadlineSeconds == oldObject.spec.activeDeadlineSeconds))
+      messageExpression: >-
+        'the containers of a Singleton pod cannot be edited in place by ' + request.userInfo.username + '; change spec.template on the Singleton instead'
+      reason: Forbidden
+    - expression: "variables.newHash == variables.oldHash"
+      messageExpression: >-
+        'only the singleton operator ({{ include "singleton-operator.serviceAccountUser" . }}) may set or change the odickins.github.io/template-hash annotation, not ' + request.userInfo.username
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-singleton-pods
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-singleton-pods
+  validationActions: ["Deny"]
+---
+# Claims: the odickins.github.io/singleton label names the one Singleton allowed to mount a claim.
+# Moving it straight from one Singleton to another would let the second start a pod on the volume
+# while the first one's pod may still write to it, so that is denied for everyone. Adding the label
+# (taking over an unlabelled claim) and removing it (releasing a claim) stay allowed; a claim moves
+# by removing the label and adding the new one, and the operator then waits until no other pod
+# uses the claim before it starts its own.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-singleton-claims
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["persistentvolumeclaims"]
+  # Cheap pre-filter: only claims labelled for a Singleton before and after the update.
+  matchConditions:
+    - name: labelled-before-and-after
+      expression: >-
+        oldObject != null &&
+        has(oldObject.metadata.labels) && 'odickins.github.io/singleton' in oldObject.metadata.labels &&
+        has(object.metadata.labels) && 'odickins.github.io/singleton' in object.metadata.labels
+  variables:
+    - name: oldLabel
+      expression: "oldObject.metadata.labels['odickins.github.io/singleton']"
+    - name: newLabel
+      expression: "object.metadata.labels['odickins.github.io/singleton']"
+  validations:
+    - expression: "variables.oldLabel == '' || variables.newLabel == '' || variables.newLabel == variables.oldLabel"
+      messageExpression: >-
+        'claim ' + object.metadata.name + ' belongs to Singleton ' + variables.oldLabel +
+        ' and cannot be relabelled for ' + variables.newLabel +
+        ' in one step: two pods could then write to one volume. Remove the label first, once Singleton ' + variables.oldLabel + ' no longer uses the claim.'
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-singleton-claims
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-singleton-claims
+  validationActions: ["Deny"]
+{{- end }}

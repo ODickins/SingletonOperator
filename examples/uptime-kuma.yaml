@@ -1,0 +1,68 @@
+# Uptime Kuma as a Singleton: one pod, never two at once (its SQLite database must not be opened
+# by two processes), restarted if it fails, data on a 2Gi ReadWriteOnce volume.
+#
+#   kubectl create namespace uptime-kuma
+#   kubectl apply -n uptime-kuma -f examples/uptime-kuma.yaml
+#   kubectl port-forward -n uptime-kuma svc/uptime-kuma 3001:3001
+apiVersion: odickins.github.io/v1
+kind: Singleton
+metadata:
+  name: uptime-kuma
+spec:
+  # The claim (uptime-kuma-data) outlives the Singleton; delete it by hand to drop the data.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+  volumeClaims:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: uptime-kuma
+    spec:
+      # Give SQLite time to close cleanly on restart.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: uptime-kuma
+          image: louislam/uptime-kuma:1
+          ports:
+            - name: http
+              containerPort: 3001
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uptime-kuma
+spec:
+  type: ClusterIP
+  selector:
+    odickins.github.io/singleton: uptime-kuma
+  ports:
+    - name: http
+      port: 3001
+      targetPort: http

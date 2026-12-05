@@ -1,0 +1,17 @@
+<!--
+  KubernetesClient and KubeOps serialise with reflection-based System.Text.Json (models, watch
+  events, patches, leases). Trimming any part of them breaks the operator at runtime in ways the
+  compiler cannot see, so those assemblies are kept whole; everything else is trimmed.
+  KubeOps.Operator and the rest of KubeOps.Abstractions are not rooted: that would keep the
+  build-time CRD transpiler (ICrdResourceFactory), which is not AOT-compatible and never runs here.
+-->
+<linker>
+  <assembly fullname="KubernetesClient" preserve="all" />
+  <assembly fullname="KubeOps.Abstractions">
+    <namespace fullname="KubeOps.Abstractions.Entities" />
+  </assembly>
+  <assembly fullname="KubeOps.KubernetesClient" preserve="all" />
+  <assembly fullname="SingletonOperator.Core" preserve="all" />
+  <!-- KubeOps resolves controllers through DI by reflection without trim annotations. -->
+  <assembly fullname="SingletonOperator" preserve="all" />
+</linker>
