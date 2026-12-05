@@ -18,11 +18,11 @@ internal static class Fixtures
     public static readonly IReadOnlyList<ObservedClaim> NoStorage = [];
 
     /// <summary>The first storage entry (or a stand-in for a Singleton without storage).</summary>
-    public static V1SingletonClaimTemplate FirstVolume(V1Singleton s) =>
-        s.Spec.VolumeClaimTemplates is { Count: > 0 } v ? v[0] : Vct("data", "1Gi");
+    public static V1SingletonVolumeClaim FirstVolume(V1Singleton s) =>
+        s.Spec.VolumeClaims is { Count: > 0 } v ? v[0] : VolumeClaim("data", "1Gi");
 
-    /// <summary>A claim template as a StatefulSet would carry it.</summary>
-    public static V1SingletonClaimTemplate Vct(string name, string size, string? storageClassName = null, string? claimName = null) => new()
+    /// <summary>A volume claim entry, shaped like a StatefulSet's volumeClaimTemplates entry.</summary>
+    public static V1SingletonVolumeClaim VolumeClaim(string name, string size, string? storageClassName = null, string? claimName = null) => new()
     {
         Metadata = new V1SingletonClaimMetadata { Name = name },
         Spec = new V1SingletonClaimSpec
@@ -33,11 +33,11 @@ internal static class Fixtures
         ClaimName = claimName,
     };
 
-    /// <summary>Adds a claim template and mounts it into the first container.</summary>
-    public static void AddVolume(V1Singleton s, V1SingletonClaimTemplate volume, string mountPath)
+    /// <summary>Adds a volume claim and mounts it into the first container.</summary>
+    public static void AddVolume(V1Singleton s, V1SingletonVolumeClaim volume, string mountPath)
     {
-        s.Spec.VolumeClaimTemplates ??= [];
-        s.Spec.VolumeClaimTemplates.Add(volume);
+        s.Spec.VolumeClaims ??= [];
+        s.Spec.VolumeClaims.Add(volume);
         var container = s.Spec.Template.Spec.Containers[0];
         container.VolumeMounts ??= [];
         container.VolumeMounts.Add(new V1VolumeMount { Name = volume.Metadata.Name, MountPath = mountPath });
@@ -97,7 +97,7 @@ internal static class Fixtures
 
     public static V1Singleton WithStorage(bool retain = true) => Singleton(s =>
     {
-        AddVolume(s, Vct("data", "2Gi"), "/app/data");
+        AddVolume(s, VolumeClaim("data", "2Gi"), "/app/data");
         SetRetain(s, retain);
     });
 

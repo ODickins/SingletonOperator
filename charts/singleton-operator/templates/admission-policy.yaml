@@ -31,22 +31,22 @@ spec:
       message: "metadata.name must be at most 63 characters: it becomes the pod name and the odickins.github.io/singleton label value."
       reason: Invalid
     - expression: "!has(object.spec.storage) || object.spec.storage == null || object.spec.storage.size() == 0"
-      message: "spec.storage has been removed: use spec.volumeClaimTemplates (plus volumeMounts in the template) and spec.persistentVolumeClaimRetentionPolicy."
+      message: "spec.storage has been removed: use spec.volumeClaims (plus volumeMounts in spec.template) and spec.persistentVolumeClaimRetentionPolicy."
       reason: Invalid
-    - expression: "!has(object.spec.volumeClaimTemplates) || object.spec.volumeClaimTemplates.all(v, isQuantity(v.spec.resources.requests.storage) && quantity(v.spec.resources.requests.storage).isGreaterThan(quantity('0')))"
-      message: "every spec.volumeClaimTemplates[].spec.resources.requests.storage must be a positive Kubernetes quantity, e.g. 2Gi."
+    - expression: "!has(object.spec.volumeClaims) || object.spec.volumeClaims.all(v, isQuantity(v.spec.resources.requests.storage) && quantity(v.spec.resources.requests.storage).isGreaterThan(quantity('0')))"
+      message: "every spec.volumeClaims[].spec.resources.requests.storage must be a positive Kubernetes quantity, e.g. 2Gi."
       reason: Invalid
     - expression: >-
-        !has(object.spec.volumeClaimTemplates) ||
-        object.spec.volumeClaimTemplates.all(a, object.spec.volumeClaimTemplates.exists_one(b,
+        !has(object.spec.volumeClaims) ||
+        object.spec.volumeClaims.all(a, object.spec.volumeClaims.exists_one(b,
           (has(b.claimName) && b.claimName != null ? b.claimName : object.metadata.name + '-' + b.metadata.name) ==
           (has(a.claimName) && a.claimName != null ? a.claimName : object.metadata.name + '-' + a.metadata.name)))
-      message: "two spec.volumeClaimTemplates entries resolve to the same claim name (claimName, or <singleton>-<metadata.name>): give each its own claim."
+      message: "two spec.volumeClaims entries resolve to the same claim name (claimName, or <singleton>-<metadata.name>): give each its own claim."
       reason: Invalid
     - expression: >-
-        !has(object.spec.volumeClaimTemplates) || !has(object.spec.template.spec) || !has(object.spec.template.spec.volumes) ||
-        object.spec.volumeClaimTemplates.all(s, !object.spec.template.spec.volumes.exists(v, v.name == s.metadata.name))
-      message: "a spec.volumeClaimTemplates[].metadata.name must not match a volume in spec.template.spec.volumes: the operator adds that volume itself."
+        !has(object.spec.volumeClaims) || !has(object.spec.template.spec) || !has(object.spec.template.spec.volumes) ||
+        object.spec.volumeClaims.all(s, !object.spec.template.spec.volumes.exists(v, v.name == s.metadata.name))
+      message: "a spec.volumeClaims[].metadata.name must not match a volume in spec.template.spec.volumes: the operator adds that volume itself."
       reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1

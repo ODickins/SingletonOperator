@@ -81,7 +81,7 @@ spec:
                     type: string
                 type: object
               storage:
-                description: 'Removed: use volumeClaimTemplates and persistentVolumeClaimRetentionPolicy. Still honoured for Singletons created before the change (with a Warning event); new Singletons cannot set it.'
+                description: 'Removed: use volumeClaims and persistentVolumeClaimRetentionPolicy. Still honoured for Singletons created before the change (with a Warning event); new Singletons cannot set it.'
                 items:
                   properties:
                     mountPath:
@@ -3371,12 +3371,12 @@ spec:
                         type: array
                     type: object
                 type: object
-              volumeClaimTemplates:
-                description: Claim templates, as in a StatefulSet. The operator creates one PersistentVolumeClaim per entry (named <singleton>-<metadata.name> unless claimName is set) and adds a pod volume called metadata.name that refers to it. Mount it with volumeMounts in spec.template, exactly as with a StatefulSet.
+              volumeClaims:
+                description: Claims for the pod. The operator creates one PersistentVolumeClaim per entry (named <singleton>-<metadata.name> unless claimName is set) and adds a pod volume called metadata.name that refers to it. Mount it with volumeMounts in spec.template, as with a StatefulSet's volumeClaimTemplates.
                 items:
                   properties:
                     apiVersion:
-                      description: Accepted so a StatefulSet's template can be pasted in unchanged; ignored.
+                      description: Accepted so an entry copied from a StatefulSet's volumeClaimTemplates keeps its apiVersion and kind; ignored.
                       nullable: true
                       type: string
                     claimName:
@@ -3387,11 +3387,11 @@ spec:
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
                     kind:
-                      description: Accepted so a StatefulSet's template can be pasted in unchanged; ignored.
+                      description: Accepted so an entry copied from a StatefulSet's volumeClaimTemplates keeps its apiVersion and kind; ignored.
                       nullable: true
                       type: string
                     metadata:
-                      description: Name of the template. The pod volume gets this name; refer to it from volumeMounts.
+                      description: Name of the pod volume (and, by default, part of the claim name), plus labels and annotations for the claim.
                       properties:
                         annotations:
                           additionalProperties:
@@ -3400,7 +3400,7 @@ spec:
                           nullable: true
                           type: object
                         creationTimestamp:
-                          description: 'Accepted so an exported StatefulSet template (creationTimestamp: null) can be pasted in; ignored.'
+                          description: 'Accepted so an exported StatefulSet entry (creationTimestamp: null) can be pasted in; ignored.'
                           nullable: true
                           type: string
                         labels:
@@ -3410,7 +3410,7 @@ spec:
                           nullable: true
                           type: object
                         name:
-                          description: Name of the template and of the pod volume. Changing it means a new, empty claim unless claimName is set.
+                          description: Name of the pod volume; refer to it from volumeMounts. The claim is <singleton>-<name> unless claimName is set. Changing it means a new, empty claim unless claimName is set.
                           maxLength: 63
                           minLength: 1
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -3468,9 +3468,9 @@ spec:
                 nullable: true
                 type: array
                 x-kubernetes-validations:
-                - message: every volumeClaimTemplates entry needs its own metadata.name
+                - message: every volumeClaims entry needs its own metadata.name
                   rule: self.all(a, self.exists_one(b, b.metadata.name == a.metadata.name))
-                - message: every volumeClaimTemplates entry needs its own claimName
+                - message: every volumeClaims entry needs its own claimName
                   rule: self.all(a, !has(a.claimName) || self.exists_one(b, has(b.claimName) && b.claimName == a.claimName))
             required:
             - template

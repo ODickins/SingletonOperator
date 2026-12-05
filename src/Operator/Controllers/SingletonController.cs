@@ -93,7 +93,7 @@ public sealed partial class SingletonController(
         if (LegacyStorage.IsUsed(stored))
         {
             await PublishAsync(singleton, "StorageFieldRemoved",
-                "spec.storage is deprecated: move it to volumeClaimTemplates, volumeMounts and persistentVolumeClaimRetentionPolicy (see the README).",
+                "spec.storage has been removed: move it to volumeClaims, volumeMounts and persistentVolumeClaimRetentionPolicy (see the README).",
                 EventType.Warning, cancellationToken);
         }
 
@@ -269,7 +269,7 @@ public sealed partial class SingletonController(
     }
 
     /// <summary>
-    /// Claims labelled for this Singleton that no current template refers to. Only needed to
+    /// Claims labelled for this Singleton that no current volumeClaims entry refers to. Only needed to
     /// release them under Retain, once the pod is settled; best-effort, like the node read.
     /// </summary>
     private async Task<IReadOnlyList<V1PersistentVolumeClaim>> ObserveUnreferencedClaimsAsync(V1Singleton singleton, PodState pod, CancellationToken ct)

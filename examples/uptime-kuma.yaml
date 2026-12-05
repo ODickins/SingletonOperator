@@ -12,7 +12,7 @@ spec:
   # The claim (uptime-kuma-data) outlives the Singleton; delete it by hand to drop the data.
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain
-  volumeClaimTemplates:
+  volumeClaims:
     - metadata:
         name: data
       spec:

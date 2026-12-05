@@ -112,7 +112,7 @@ function Wait-SingletonRunning([string] $Name, [int] $TimeoutSeconds = 180) {
 
 function New-SingletonManifest([string] $Name, [string] $Message = 'v1', [bool] $Retain = $true, [int] $Grace = 8, [switch] $ExtraVolume, [string] $ClaimName) {
     $whenDeleted = if ($Retain) { 'Retain' } else { 'Delete' }
-    # StatefulSet shape: claim templates at spec level, volumeMounts in the pod template.
+    # StatefulSet shape: volume claims at spec level, volumeMounts in the pod template.
     $extraClaim = if ($ExtraVolume) { "`n    - metadata:`n        name: cache`n      spec:`n        accessModes: [ReadWriteOnce]`n        resources:`n          requests:`n            storage: 32Mi" } else { '' }
     $extraMount = if ($ExtraVolume) { "`n            - name: cache`n              mountPath: /cache" } else { '' }
     $claimNameLine = if ($ClaimName) { "`n      claimName: $ClaimName" } else { '' }
@@ -128,7 +128,7 @@ spec:
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: $whenDeleted
     whenScaled: Retain
-  volumeClaimTemplates:
+  volumeClaims:
     - metadata:
         name: data
       spec:
@@ -241,7 +241,7 @@ try {
         Wait-Until -Description 'PVC web-data Bound' -Condition { (kc get pvc web-data -n $TestNs -o 'jsonpath={.status.phase}') -eq 'Bound' }
         $pvcOwners = kc get pvc web-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences}'
         Assert-True ([string]::IsNullOrEmpty($pvcOwners)) 'retained PVC must not have an owner reference'
-        # A second claim template: its own claim, mounted next to the first.
+        # A second volume claim: its own claim, mounted next to the first.
         Wait-Until -Description 'PVC web-cache Bound' -Condition { (kc get pvc web-cache -n $TestNs -o 'jsonpath={.status.phase}') -eq 'Bound' }
         $mounts = @($pods[0].spec.containers[0].volumeMounts | ForEach-Object { "$($_.name)=$($_.mountPath)" })
         Assert-True ($mounts -contains 'data=/data' -and $mounts -contains 'cache=/cache') "mounts: $($mounts -join ', ')"
@@ -376,22 +376,26 @@ spec:
         kc delete pod bystander -n $TestNs --wait=false | Out-Null
     }
 
-    Invoke-Test 'validation: bad claim templates are rejected' {
+    Invoke-Test 'validation: bad volume claims are rejected' {
         $bad = (New-SingletonManifest -Name 'badsize') -replace 'storage: 64Mi', 'storage: 1.2.3Gi'
         $result = Invoke-AllowFailure { $bad | kubectl --context $Context apply -f - }
         Assert-True ($result.ExitCode -ne 0) "Singleton with storage 1.2.3Gi was accepted: $($result.Output)"
         $dup = (New-SingletonManifest -Name 'dupname' -ExtraVolume) -replace 'name: cache', 'name: data'
         $result = Invoke-AllowFailure { $dup | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'metadata.name') "two claim templates with one name were accepted: $($result.Output)"
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'metadata.name') "two volume claims with one name were accepted: $($result.Output)"
         $mode = (New-SingletonManifest -Name 'badmode') -replace 'accessModes: \[ReadWriteOnce\]', 'accessModes: [ReadWriteSometimes]'
         $result = Invoke-AllowFailure { $mode | kubectl --context $Context apply -f - }
         Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'accessModes') "unknown access mode was accepted: $($result.Output)"
         $shared = New-SingletonManifest -Name 'dupclaim' -ExtraVolume -ClaimName 'dupclaim-cache'
         $result = Invoke-AllowFailure { $shared | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'same claim name') "two templates on one claim were accepted: $($result.Output)"
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'same claim name') "two volume claims on one claim were accepted: $($result.Output)"
         $clash = (New-SingletonManifest -Name 'clash') -replace '      containers:', "      volumes:`n        - name: data`n          emptyDir: {}`n      containers:"
         $result = Invoke-AllowFailure { $clash | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'adds that volume') "claim template name matching a template volume was accepted: $($result.Output)"
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'adds that volume') "volume claim name matching a pod template volume was accepted: $($result.Output)"
+        # The field was renamed from volumeClaimTemplates; strict validation names the old one.
+        $old = (New-SingletonManifest -Name 'oldfield') -replace '  volumeClaims:', '  volumeClaimTemplates:'
+        $result = Invoke-AllowFailure { $old | kubectl --context $Context apply -f - }
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'unknown field "spec.volumeClaimTemplates"') "the old volumeClaimTemplates field was accepted: $($result.Output)"
     }
 
     Invoke-Test 'takeover: claimName adopts a StatefulSet-style claim once labelled, data intact' {
@@ -539,10 +543,10 @@ spec:
         }
     }
 
-    Invoke-Test 'retain: a claim left behind by a renamed template is released too' {
+    Invoke-Test 'retain: a claim left behind by a renamed volume claim is released too' {
         Apply (New-SingletonManifest -Name 'renamed' -Retain $false -Grace 1)
         Wait-SingletonRunning 'renamed'
-        $rename = '[{"op":"replace","path":"/spec/volumeClaimTemplates/0/metadata/name","value":"state"},' +
+        $rename = '[{"op":"replace","path":"/spec/volumeClaims/0/metadata/name","value":"state"},' +
             '{"op":"replace","path":"/spec/template/spec/containers/0/volumeMounts/0/name","value":"state"}]'
         kc patch sgl renamed -n $TestNs --type json -p $rename | Out-Null
         Wait-Until -Description 'pod recreated on renamed-state' -TimeoutSeconds 120 -Condition {

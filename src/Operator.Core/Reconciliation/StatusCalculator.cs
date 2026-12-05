@@ -206,7 +206,7 @@ public static class StatusCalculator
     {
         if (executed is Wait { Reason: WaitReason.DuplicateClaimName })
         {
-            return new(false, "DuplicateClaimName", "Two volumeClaimTemplates entries resolve to the same claim name (claimName, or <singleton>-<metadata.name>). Give each its own claim.");
+            return new(false, "DuplicateClaimName", "Two volumeClaims entries resolve to the same claim name (claimName, or <singleton>-<metadata.name>). Give each its own claim.");
         }
 
         if (claims.Select(c => c.State.Value).OfType<PvcForeign>().FirstOrDefault() is { } f)
@@ -290,7 +290,7 @@ public static class StatusCalculator
     {
         if (executed is Wait { Reason: WaitReason.DuplicateClaimName })
         {
-            return new(false, "DuplicateClaimName", "No claim is created while two templates resolve to the same claim name.");
+            return new(false, "DuplicateClaimName", "No claim is created while two volumeClaims entries resolve to the same claim name.");
         }
 
         if (claims.Count == 0)
@@ -325,10 +325,10 @@ public static class StatusCalculator
     };
 
     /// <summary>
-    /// Differences between a claim template and its existing claim. The operator never edits a claim
+    /// Differences between a volume claim entry and its existing claim. The operator never edits a claim
     /// (size and class are create-time settings), so it reports them instead.
     /// </summary>
-    private static string ClaimDrift(V1SingletonClaimTemplate volume, V1PersistentVolumeClaim claim)
+    private static string ClaimDrift(V1SingletonVolumeClaim volume, V1PersistentVolumeClaim claim)
     {
         var drift = string.Empty;
         var requested = claim.Spec?.Resources?.Requests?.TryGetValue("storage", out var q) == true ? q : null;

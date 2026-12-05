@@ -25,15 +25,15 @@ public sealed class V1SingletonSpec
     [JsonPropertyName("template")]
     public V1PodTemplateSpec Template { get; set; } = new();
 
-    /// <summary>Claim templates, StatefulSet style: one claim per entry, mounted by the template's volumeMounts.</summary>
-    [Description("Claim templates, as in a StatefulSet. The operator creates one PersistentVolumeClaim per entry (named <singleton>-<metadata.name> unless claimName is set) and adds a pod volume called metadata.name that refers to it. Mount it with volumeMounts in spec.template, exactly as with a StatefulSet.")]
+    /// <summary>The pod's claims: one PersistentVolumeClaim per entry, mounted by volumeMounts in spec.template.</summary>
+    [Description("Claims for the pod. The operator creates one PersistentVolumeClaim per entry (named <singleton>-<metadata.name> unless claimName is set) and adds a pod volume called metadata.name that refers to it. Mount it with volumeMounts in spec.template, as with a StatefulSet's volumeClaimTemplates.")]
     [Items(-1, MaxVolumes)]
-    [ValidationRule("self.all(a, self.exists_one(b, b.metadata.name == a.metadata.name))", message: "every volumeClaimTemplates entry needs its own metadata.name")]
-    [ValidationRule("self.all(a, !has(a.claimName) || self.exists_one(b, has(b.claimName) && b.claimName == a.claimName))", message: "every volumeClaimTemplates entry needs its own claimName")]
-    [JsonPropertyName("volumeClaimTemplates")]
-    public IList<V1SingletonClaimTemplate>? VolumeClaimTemplates { get; set; }
+    [ValidationRule("self.all(a, self.exists_one(b, b.metadata.name == a.metadata.name))", message: "every volumeClaims entry needs its own metadata.name")]
+    [ValidationRule("self.all(a, !has(a.claimName) || self.exists_one(b, has(b.claimName) && b.claimName == a.claimName))", message: "every volumeClaims entry needs its own claimName")]
+    [JsonPropertyName("volumeClaims")]
+    public IList<V1SingletonVolumeClaim>? VolumeClaims { get; set; }
 
-    /// <summary>Upper bound on <see cref="VolumeClaimTemplates"/> entries (keeps the CEL rules cheap).</summary>
+    /// <summary>Upper bound on <see cref="VolumeClaims"/> entries (keeps the CEL rules cheap).</summary>
     public const int MaxVolumes = 16;
 
     /// <summary>What happens to the claims when the Singleton is deleted.</summary>
@@ -42,11 +42,11 @@ public sealed class V1SingletonSpec
     public V1SingletonClaimRetentionPolicy? PersistentVolumeClaimRetentionPolicy { get; set; }
 
     /// <summary>
-    /// Removed in favour of <see cref="VolumeClaimTemplates"/>. Kept in the schema only so a Singleton
+    /// Removed in favour of <see cref="VolumeClaims"/>. Kept in the schema only so a Singleton
     /// written by an earlier build keeps it (instead of the API server pruning it and the pod being
     /// recreated without its volume). The operator translates it (<see cref="Reconciliation.LegacyStorage"/>).
     /// </summary>
-    [Description("Removed: use volumeClaimTemplates and persistentVolumeClaimRetentionPolicy. Still honoured for Singletons created before the change (with a Warning event); new Singletons cannot set it.")]
+    [Description("Removed: use volumeClaims and persistentVolumeClaimRetentionPolicy. Still honoured for Singletons created before the change (with a Warning event); new Singletons cannot set it.")]
     [XListType(XListType.Map)]
     [XListMapKeys("name")]
     [JsonPropertyName("storage")]
@@ -112,18 +112,18 @@ public sealed class V1SingletonClaimRetentionPolicy
     public string? WhenScaled { get; set; }
 }
 
-public sealed class V1SingletonClaimTemplate
+public sealed class V1SingletonVolumeClaim
 {
-    [Description("Accepted so a StatefulSet's template can be pasted in unchanged; ignored.")]
+    [Description("Accepted so an entry copied from a StatefulSet's volumeClaimTemplates keeps its apiVersion and kind; ignored.")]
     [JsonPropertyName("apiVersion")]
     public string? ApiVersion { get; set; }
 
-    [Description("Accepted so a StatefulSet's template can be pasted in unchanged; ignored.")]
+    [Description("Accepted so an entry copied from a StatefulSet's volumeClaimTemplates keeps its apiVersion and kind; ignored.")]
     [JsonPropertyName("kind")]
     public string? Kind { get; set; }
 
     [Required]
-    [Description("Name of the template. The pod volume gets this name; refer to it from volumeMounts.")]
+    [Description("Name of the pod volume (and, by default, part of the claim name), plus labels and annotations for the claim.")]
     [JsonPropertyName("metadata")]
     public V1SingletonClaimMetadata Metadata { get; set; } = new();
 
@@ -141,12 +141,12 @@ public sealed class V1SingletonClaimTemplate
 
 public sealed class V1SingletonClaimMetadata
 {
-    [Description("Accepted so an exported StatefulSet template (creationTimestamp: null) can be pasted in; ignored.")]
+    [Description("Accepted so an exported StatefulSet entry (creationTimestamp: null) can be pasted in; ignored.")]
     [JsonPropertyName("creationTimestamp")]
     public string? CreationTimestamp { get; set; }
 
     [Required]
-    [Description("Name of the template and of the pod volume. Changing it means a new, empty claim unless claimName is set.")]
+    [Description("Name of the pod volume; refer to it from volumeMounts. The claim is <singleton>-<name> unless claimName is set. Changing it means a new, empty claim unless claimName is set.")]
     [Pattern("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")]
     [Length(1, 63)]
     [JsonPropertyName("name")]

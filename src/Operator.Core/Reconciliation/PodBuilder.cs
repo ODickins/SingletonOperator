@@ -21,7 +21,7 @@ public static class PodBuilder
 
     /// <summary>
     /// Hash stored in <see cref="SingletonConstants.TemplateHashAnnotation"/>. It covers only user input
-    /// that reaches the pod: spec.template, plus each claim template's name and claim name (sorted by
+    /// that reaches the pod: spec.template, plus each volume claim's name and claim name (sorted by
     /// name, so reordering the list changes nothing). Claim-only settings (spec, labels, retention
     /// policy) are excluded because changing them cannot change the pod. The input is
     /// canonicalised (object keys sorted, nulls dropped) and the hash does not include what the
@@ -39,6 +39,7 @@ public static class PodBuilder
         var input = new JsonObject
         {
             ["template"] = JsonNode.Parse(KubernetesJson.Serialize(singleton.Spec.Template)),
+            // Frozen hash input key: renaming it would restart every pod with claims.
             ["volumeClaimTemplates"] = storage,
         };
         var canonical = Canonicalize(input)?.ToJsonString() ?? "null";
@@ -46,9 +47,9 @@ public static class PodBuilder
         return Convert.ToHexStringLower(digest.AsSpan(0, 10));
     }
 
-    /// <summary>The Singleton's claim templates; empty when spec.volumeClaimTemplates is unset.</summary>
-    public static IReadOnlyList<V1SingletonClaimTemplate> Volumes(V1Singleton singleton) =>
-        singleton.Spec.VolumeClaimTemplates is { Count: > 0 } list ? [.. list] : [];
+    /// <summary>The Singleton's volume claims; empty when spec.volumeClaims is unset.</summary>
+    public static IReadOnlyList<V1SingletonVolumeClaim> Volumes(V1Singleton singleton) =>
+        singleton.Spec.VolumeClaims is { Count: > 0 } list ? [.. list] : [];
 
     /// <summary>Sorted object keys, no null members, so equal specs hash equal regardless of field order.</summary>
     private static JsonNode? Canonicalize(JsonNode? node) => node switch
@@ -101,11 +102,11 @@ public static class PodBuilder
     }
 
     /// <summary>
-    /// Adds the pod volume for one claim template, as a StatefulSet does. Mounting it is up to the
+    /// Adds the pod volume for one volume claim, as a StatefulSet does. Mounting it is up to the
     /// template's volumeMounts. A template volume with the same name is replaced (admission rejects
     /// that spec, so this only matters when the policy is not installed).
     /// </summary>
-    private static void InjectStorage(V1PodSpec spec, string singletonName, V1SingletonClaimTemplate volume)
+    private static void InjectStorage(V1PodSpec spec, string singletonName, V1SingletonVolumeClaim volume)
     {
         var volumes = spec.Volumes?.Where(v => v.Name != volume.Metadata.Name).ToList() ?? [];
         volumes.Add(new V1Volume
@@ -122,15 +123,15 @@ public static class PodBuilder
 
 public static class PvcBuilder
 {
-    /// <summary>The claim's name: claimName when set, otherwise &lt;singleton&gt;-&lt;template name&gt;.</summary>
-    public static string ClaimName(string singletonName, V1SingletonClaimTemplate volume) =>
+    /// <summary>The claim's name: claimName when set, otherwise &lt;singleton&gt;-&lt;metadata.name&gt;.</summary>
+    public static string ClaimName(string singletonName, V1SingletonVolumeClaim volume) =>
         volume.ClaimName is { Length: > 0 } name ? name : $"{singletonName}-{volume.Metadata.Name}";
 
     /// <summary>True unless persistentVolumeClaimRetentionPolicy.whenDeleted is Delete.</summary>
     public static bool RetainOnDelete(V1Singleton singleton) =>
         singleton.Spec.PersistentVolumeClaimRetentionPolicy?.WhenDeleted != V1SingletonClaimRetentionPolicy.Delete;
 
-    public static V1PersistentVolumeClaim Build(V1Singleton singleton, V1SingletonClaimTemplate volume)
+    public static V1PersistentVolumeClaim Build(V1Singleton singleton, V1SingletonVolumeClaim volume)
     {
         var labels = new Dictionary<string, string>(volume.Metadata.Labels ?? new Dictionary<string, string>(), StringComparer.Ordinal)
         {

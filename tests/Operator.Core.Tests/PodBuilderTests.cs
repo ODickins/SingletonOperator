@@ -93,7 +93,7 @@ public sealed class PodBuilderTests
     [Fact]
     public void Claim_name_override_is_used_by_the_pod_volume()
     {
-        var s = Singleton(x => AddVolume(x, Vct("data", "2Gi", claimName: "data-web-0"), "/app/data"));
+        var s = Singleton(x => AddVolume(x, VolumeClaim("data", "2Gi", claimName: "data-web-0"), "/app/data"));
 
         PodBuilder.Build(s).Spec.Volumes.Should().ContainSingle().Which.PersistentVolumeClaim.ClaimName.Should().Be("data-web-0");
     }
@@ -189,7 +189,7 @@ public sealed class PodBuilderTests
         var before = PodBuilder.TemplateHash(WithStorage());
         var after = PodBuilder.TemplateHash(Singleton(s =>
         {
-            var volume = Vct("data", "20Gi", storageClassName: "fast");
+            var volume = VolumeClaim("data", "20Gi", storageClassName: "fast");
             volume.Metadata.Labels = new Dictionary<string, string> { ["tier"] = "gold" };
             volume.Spec.AccessModes = ["ReadWriteOncePod"];
             AddVolume(s, volume, "/app/data");
@@ -204,9 +204,9 @@ public sealed class PodBuilderTests
     {
         var before = PodBuilder.TemplateHash(WithStorage());
 
-        PodBuilder.TemplateHash(Singleton(s => AddVolume(s, Vct("data", "2Gi"), "/other"))).Should().NotBe(before);
-        PodBuilder.TemplateHash(Singleton(s => AddVolume(s, Vct("state", "2Gi"), "/app/data"))).Should().NotBe(before);
-        PodBuilder.TemplateHash(Singleton(s => AddVolume(s, Vct("data", "2Gi", claimName: "data-kuma-0"), "/app/data"))).Should().NotBe(before);
+        PodBuilder.TemplateHash(Singleton(s => AddVolume(s, VolumeClaim("data", "2Gi"), "/other"))).Should().NotBe(before);
+        PodBuilder.TemplateHash(Singleton(s => AddVolume(s, VolumeClaim("state", "2Gi"), "/app/data"))).Should().NotBe(before);
+        PodBuilder.TemplateHash(Singleton(s => AddVolume(s, VolumeClaim("data", "2Gi", claimName: "data-kuma-0"), "/app/data"))).Should().NotBe(before);
     }
 
     [Fact]

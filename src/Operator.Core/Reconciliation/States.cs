@@ -30,7 +30,7 @@ public union PodState(NoPod, PodTerminating, PodFailed, PodRunning, PodDrifted, 
 
 // ---- Observed claim -----------------------------------------------------------------------
 
-/// <summary>The claim for a claim template does not exist.</summary>
+/// <summary>The claim for a volume claim entry does not exist.</summary>
 public sealed record PvcMissing;
 
 /// <summary>The claim exists but is not bound yet (normal with WaitForFirstConsumer).</summary>
@@ -47,8 +47,8 @@ public sealed record PvcForeign(V1PersistentVolumeClaim Claim);
 
 public union PvcState(PvcMissing, PvcPending, PvcBound, PvcTerminating, PvcForeign);
 
-/// <summary>One spec.volumeClaimTemplates entry and what was observed for its claim.</summary>
-public sealed record ObservedClaim(V1SingletonClaimTemplate Volume, PvcState State);
+/// <summary>One spec.volumeClaims entry and what was observed for its claim.</summary>
+public sealed record ObservedClaim(V1SingletonVolumeClaim Volume, PvcState State);
 
 // ---- Observed node ------------------------------------------------------------------------
 

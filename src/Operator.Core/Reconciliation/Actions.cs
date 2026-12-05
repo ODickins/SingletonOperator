@@ -55,7 +55,7 @@ public enum WaitReason
     /// <summary>The pod was evicted from a lost node; it is force-deleted once its deletion deadline plus the recovery timeout passes.</summary>
     NodeLostRecoveryPending,
 
-    /// <summary>Two claim templates resolve to the same claim name; nothing is created until the spec is fixed.</summary>
+    /// <summary>Two volume claims resolve to the same claim name; nothing is created until the spec is fixed.</summary>
     DuplicateClaimName,
 }
 

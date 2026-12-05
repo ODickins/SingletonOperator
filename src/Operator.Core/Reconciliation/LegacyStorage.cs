@@ -6,7 +6,7 @@ namespace SingletonOperator.Core.Reconciliation;
 
 /// <summary>
 /// Keeps Singletons written with the removed spec.storage field working until they are migrated.
-/// Each old entry is translated into what the current model would say: a claim template of the
+/// Each old entry is translated into what the current model would say: a volume claim of the
 /// same name (so the same claim, &lt;singleton&gt;-&lt;name&gt;), and the volumeMount the old build injected
 /// into every container and init container.
 /// </summary>
@@ -17,7 +17,7 @@ public static class LegacyStorage
 
     /// <summary>
     /// The Singleton as the reconciler should see it: unchanged without spec.storage, otherwise a
-    /// copy with the entries translated. Entries already in volumeClaimTemplates (same name) win.
+    /// copy with the entries translated. Entries already in volumeClaims (same name) win.
     /// </summary>
     public static V1Singleton Effective(V1Singleton singleton)
     {
@@ -29,10 +29,10 @@ public static class LegacyStorage
         var copy = KubernetesJson.Deserialize<V1Singleton>(KubernetesJson.Serialize(singleton));
         var spec = copy.Spec;
         var entries = spec.LegacyStorage!.Where(e => !string.IsNullOrEmpty(e.Name)).ToList();
-        var templates = spec.VolumeClaimTemplates?.ToList() ?? [];
-        foreach (var entry in entries.Where(e => templates.All(t => t.Metadata.Name != e.Name)))
+        var claims = spec.VolumeClaims?.ToList() ?? [];
+        foreach (var entry in entries.Where(e => claims.All(c => c.Metadata.Name != e.Name)))
         {
-            templates.Add(new V1SingletonClaimTemplate
+            claims.Add(new V1SingletonVolumeClaim
             {
                 Metadata = new V1SingletonClaimMetadata { Name = entry.Name },
                 Spec = new V1SingletonClaimSpec
@@ -43,7 +43,7 @@ public static class LegacyStorage
             });
         }
 
-        spec.VolumeClaimTemplates = templates;
+        spec.VolumeClaims = claims;
 
         // retainOnDelete was per entry; the policy is per Singleton. Delete only when every entry
         // asked for it, so no claim that was meant to be kept becomes deletable.

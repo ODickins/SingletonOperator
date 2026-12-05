@@ -73,11 +73,11 @@ public static class SingletonReconciler
         return actual == desired ? new PodRunning(pod) : new PodDrifted(pod, actual, desired);
     }
 
-    /// <summary>Classify the claim of one claim template.</summary>
+    /// <summary>Classify the claim of one volume claim entry.</summary>
     /// <param name="singleton">The owner.</param>
-    /// <param name="volume">The claim template.</param>
+    /// <param name="volume">The volume claim entry.</param>
     /// <param name="claim">The claim named by <see cref="PvcBuilder.ClaimName"/>, or null when there is none.</param>
-    public static ObservedClaim ObservePvc(V1Singleton singleton, V1SingletonClaimTemplate volume, V1PersistentVolumeClaim? claim) =>
+    public static ObservedClaim ObservePvc(V1Singleton singleton, V1SingletonVolumeClaim volume, V1PersistentVolumeClaim? claim) =>
         new(volume, ClassifyClaim(singleton, claim));
 
     private static PvcState ClassifyClaim(V1Singleton singleton, V1PersistentVolumeClaim? claim)
@@ -127,7 +127,7 @@ public static class SingletonReconciler
     /// <summary>Decide the single next step.</summary>
     /// <param name="singleton">The Singleton as last read.</param>
     /// <param name="pod">Observed pod.</param>
-    /// <param name="claims">Observed claims, one per spec.volumeClaimTemplates entry.</param>
+    /// <param name="claims">Observed claims, one per spec.volumeClaims entry.</param>
     /// <param name="node">Observed node of the pod.</param>
     /// <param name="recovery">Operator-wide node-loss recovery defaults: a pod evicted from a lost node is force-deleted once its deletionTimestamp plus the timeout has passed.</param>
     /// <param name="now">Current time (UTC); the restart back-off and the node-loss deadline depend on it.</param>
@@ -136,7 +136,7 @@ public static class SingletonReconciler
 
     /// <inheritdoc cref="Decide(V1Singleton, PodState, IReadOnlyList{ObservedClaim}, NodeState, NodeLossRecoveryPolicy, DateTime)"/>
     /// <param name="unreferenced">
-    /// Claims labelled for this Singleton that no current template refers to (a template was
+    /// Claims labelled for this Singleton that no current volumeClaims entry refers to (an entry was
     /// removed or renamed, or its claimName changed). Only their owner reference is managed: they
     /// are released when whenDeleted is Retain, so Retain protects every claim of the Singleton.
     /// </param>
@@ -154,7 +154,7 @@ public static class SingletonReconciler
             return nodeStep;
         }
 
-        // Two templates on one claim would silently share a volume. Admission rejects this; the
+        // Two entries on one claim would silently share a volume. Admission rejects this; the
         // policy is optional, so the operator refuses too (the running pod, if any, is left alone).
         if (HasDuplicateClaimNames(singleton))
         {
@@ -292,7 +292,7 @@ public static class SingletonReconciler
 
     private const string UnreachableTaint = "node.kubernetes.io/unreachable";
 
-    /// <summary>True when two claim templates resolve to the same claim name.</summary>
+    /// <summary>True when two volume claims resolve to the same claim name.</summary>
     public static bool HasDuplicateClaimNames(V1Singleton singleton)
     {
         var names = PodBuilder.Volumes(singleton).Select(v => PvcBuilder.ClaimName(singleton.Metadata.Name, v)).ToList();
@@ -322,7 +322,7 @@ public static class SingletonReconciler
     /// <remarks>
     /// Returns <c>Nullable&lt;ReconcileAction&gt;</c>. Never write <c>null</c> where a union is the
     /// target type: it converts to a union whose Value is null, not to "no action".
-    /// Claims no template refers to any more are only released (ReleaseStep), never mounted or adopted.
+    /// Claims no volumeClaims entry refers to any more are only released (ReleaseStep), never mounted or adopted.
     /// </remarks>
     private static ReconcileAction? StorageStep(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims)
     {
