@@ -53,18 +53,18 @@ public sealed class V1SingletonSpec
     public IList<V1SingletonLegacyVolume>? LegacyStorage { get; set; }
 
     /// <summary>Opt-in automatic recovery when the pod's node is lost.</summary>
-    [Description("Recover automatically when the pod's node stops responding (Ready=Unknown): once Kubernetes has evicted the pod and its deletion deadline plus timeoutSeconds has passed, the pod is force-deleted so a replacement can start on another node. Unset fields use the operator's defaults (Helm values nodeLossRecovery.*).")]
+    [Description("Recover automatically when the pod's node stops responding (Ready=Unknown): once Kubernetes has evicted the pod and its deletion deadline plus timeoutSeconds has passed, the pod is force-deleted so a replacement can start on another node. A pod that was already being deleted when the node was lost also waits as long as an eviction would have: the loss plus its node.kubernetes.io/unreachable toleration plus timeoutSeconds. Unset fields use the operator's defaults (Helm values nodeLossRecovery.*).")]
     [JsonPropertyName("nodeLossRecovery")]
     public V1SingletonNodeLossRecovery? NodeLossRecovery { get; set; }
 }
 
 public sealed class V1SingletonNodeLossRecovery
 {
-    [Description("Force-delete the evicted pod of a lost node so it can be recreated elsewhere. WARNING: a node that is only partitioned may still be running the old container, so two copies can briefly run at once. A pod that tolerates node.kubernetes.io/unreachable indefinitely (including a key-less Exists toleration) is never evicted, so it is never recovered; recovery also waits while Kubernetes pauses evictions during large or total zone outages. Unset uses the operator default.")]
+    [Description("Force-delete the evicted pod of a lost node so it can be recreated elsewhere. WARNING: a node that is only partitioned may still be running the old container, so two copies can briefly run at once. A pod whose matching node.kubernetes.io/unreachable tolerations are all unlimited (including a key-less Exists toleration) is never evicted, so it is never recovered; recovery also waits while Kubernetes pauses evictions during large or total zone outages. Unset uses the operator default.")]
     [JsonPropertyName("enabled")]
     public bool? Enabled { get; set; }
 
-    [Description("Seconds to wait after the pod's deletionTimestamp (which already includes its termination grace period) before force-deleting it, and at least this long after the pod's creation. A delay, not proof the containers stopped. Unset uses the operator default (60).")]
+    [Description("Seconds to wait after the pod's deletionTimestamp (which already includes its termination grace period) before force-deleting it, and at least this long after the pod's creation (for a pod deleted before the node was lost, also after the loss plus its unreachable toleration). A delay, not proof the containers stopped. Unset uses the operator default (60).")]
     [RangeMinimum(0)]
     [RangeMaximum(86400)]
     [JsonPropertyName("timeoutSeconds")]

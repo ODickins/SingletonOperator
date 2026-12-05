@@ -44,7 +44,8 @@ podDisruptionBudget:
 
 admissionPolicy:
   # -- Install ValidatingAdmissionPolicies that reject Singletons with restartPolicy other than Always,
-  # and pods labelled odickins.github.io/singleton that the operator did not create. Requires Kubernetes >= 1.30.
+  # pods labelled odickins.github.io/singleton that the operator did not create, and claims relabelled
+  # from one Singleton straight to another. Requires Kubernetes >= 1.30.
   enabled: true
 
 # Node-loss recovery: what happens to a Singleton's pod when its node stops responding
@@ -54,7 +55,7 @@ admissionPolicy:
 # grace period). With no kubelet to confirm, the pod then stays Terminating; once the deletion
 # deadline plus timeoutSeconds has passed, the operator force-deletes it and starts a replacement
 # on a healthy node. The timeout is a delay, not proof: a node that is only partitioned may still
-# be running the old container. A pod that tolerates unreachable indefinitely is never evicted, and
+# be running the old container. A pod whose unreachable tolerations are all unlimited is never evicted, and
 # recovery waits while Kubernetes pauses evictions (large or total zone outages). A deleted Node
 # object is left to Kubernetes' pod garbage collector. Each Singleton can override both settings
 # in spec.nodeLossRecovery; these are the defaults for Singletons that do not.

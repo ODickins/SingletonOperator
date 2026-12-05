@@ -92,6 +92,15 @@ public static class SingletonReconciler
             return new PvcTerminating(claim);
         }
 
+        // Owned by something other than a Singleton (e.g. a StatefulSet's claim, which the
+        // StatefulSet's deletion garbage-collects): mounting it would tie this Singleton's data to
+        // that owner's lifetime. Refused, never stripped: the owner may still be in use. References
+        // to other Singletons are dropped on adoption instead (OwnershipStep).
+        if (ForeignOwner(claim) is not null)
+        {
+            return new PvcForeign(claim);
+        }
+
         // A claim we created always carries our label. Owner references alone cannot tell,
         // because a retained claim deliberately has none.
         if (claim.Metadata.Labels?.TryGetValue(SingletonConstants.SingletonLabel, out var owner) != true
@@ -101,6 +110,42 @@ public static class SingletonReconciler
         }
 
         return claim.Status?.Phase == "Bound" ? new PvcBound(claim) : new PvcPending(claim);
+    }
+
+    /// <summary>The claim's first owner reference that is not a Singleton, or null when there is none.</summary>
+    public static V1OwnerReference? ForeignOwner(V1PersistentVolumeClaim claim) =>
+        claim.Metadata.OwnerReferences?.FirstOrDefault(o =>
+            o.Kind != SingletonConstants.Kind
+            || o.ApiVersion?.StartsWith(SingletonConstants.Group + "/", StringComparison.Ordinal) != true);
+
+    /// <summary>
+    /// Pods other than this Singleton's own that mount one of its claims and may still be running
+    /// (terminating pods count: their containers can still write).
+    /// </summary>
+    /// <param name="singleton">The owner.</param>
+    /// <param name="pods">The pods in the Singleton's namespace.</param>
+    public static IReadOnlyList<ClaimUser> ClaimUsers(V1Singleton singleton, IEnumerable<V1Pod> pods)
+    {
+        var name = singleton.Metadata.Name;
+        var claimNames = PodBuilder.Volumes(singleton).Select(v => PvcBuilder.ClaimName(name, v)).ToHashSet(StringComparer.Ordinal);
+        if (claimNames.Count == 0)
+        {
+            return [];
+        }
+
+        var users = new List<ClaimUser>();
+        foreach (var pod in pods.Where(p => p.Metadata.Name != name && p.Status?.Phase is not ("Succeeded" or "Failed")))
+        {
+            foreach (var volume in pod.Spec?.Volumes ?? [])
+            {
+                if (volume.PersistentVolumeClaim?.ClaimName is { } claim && claimNames.Contains(claim))
+                {
+                    users.Add(new ClaimUser(claim, pod.Metadata.Name));
+                }
+            }
+        }
+
+        return users;
     }
 
     /// <summary>Classify the node the pod is bound to.</summary>
@@ -140,7 +185,15 @@ public static class SingletonReconciler
     /// removed or renamed, or its claimName changed). Only their owner reference is managed: they
     /// are released when whenDeleted is Retain, so Retain protects every claim of the Singleton.
     /// </param>
-    public static ReconcileAction Decide(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1PersistentVolumeClaim> unreferenced, NodeState node, NodeLossRecoveryPolicy recovery, DateTime now)
+    public static ReconcileAction Decide(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1PersistentVolumeClaim> unreferenced, NodeState node, NodeLossRecoveryPolicy recovery, DateTime now) =>
+        Decide(singleton, pod, claims, unreferenced, [], node, recovery, now);
+
+    /// <inheritdoc cref="Decide(V1Singleton, PodState, IReadOnlyList{ObservedClaim}, IReadOnlyList{V1PersistentVolumeClaim}, NodeState, NodeLossRecoveryPolicy, DateTime)"/>
+    /// <param name="podsInNamespace">
+    /// The pods in the Singleton's namespace, read only while there is no pod and the Singleton has
+    /// claims. No pod is created while another one still uses a claim (see <see cref="ClaimUsers"/>).
+    /// </param>
+    public static ReconcileAction Decide(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1PersistentVolumeClaim> unreferenced, IReadOnlyList<V1Pod> podsInNamespace, NodeState node, NodeLossRecoveryPolicy recovery, DateTime now)
     {
         // The Singleton itself is going away: garbage collection owns cleanup from here.
         if (singleton.Metadata.DeletionTimestamp is not null)
@@ -148,6 +201,21 @@ public static class SingletonReconciler
             return new Wait(WaitReason.SingletonDeleting, RequeueTerminating);
         }
 
+        var next = NextStep(singleton, pod, claims, podsInNamespace, node, recovery, now);
+
+        // Housekeeping, in every state: Retain must hold for claims the spec no longer refers to as
+        // well. Only in place of a wait or a status update, so a refused release never holds up pod
+        // creation or replacement.
+        if (next.Value is Wait or UpdateStatus && ReleaseStep(singleton, unreferenced) is { } release)
+        {
+            return release;
+        }
+
+        return next;
+    }
+
+    private static ReconcileAction NextStep(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1Pod> podsInNamespace, NodeState node, NodeLossRecoveryPolicy recovery, DateTime now)
+    {
         // A pod on a lost node comes first: nothing else can make progress while it exists.
         if (NodeStep(singleton, pod, node, recovery.For(singleton), now) is { } nodeStep)
         {
@@ -167,13 +235,6 @@ public static class SingletonReconciler
             return step;
         }
 
-        // Housekeeping, only once the pod is settled: Retain must hold for claims the spec no longer
-        // refers to as well, but a refused release must never hold up pod creation or replacement.
-        if (pod.Value is PodRunning && ReleaseStep(singleton, unreferenced) is { } release)
-        {
-            return release;
-        }
-
         return pod switch
         {
             // Crash-loop back-off: a pod that keeps failing is not replaced in a tight loop.
@@ -182,6 +243,11 @@ public static class SingletonReconciler
             NoPod when singleton.Status is { BackoffUntil: { } until } status
                 && until > now && (status.BackoffTemplateHash is null || status.BackoffTemplateHash == PodBuilder.TemplateHash(singleton))
                 => new Wait(WaitReason.BackOff, until - now),
+
+            // Two pods on one claim would corrupt its data, and ReadWriteOnce only stops that across
+            // nodes. Another pod may still use the claim (e.g. a StatefulSet pod whose claim was just
+            // labelled for takeover), so creation waits until it is gone.
+            NoPod when ClaimUsers(singleton, podsInNamespace).Count > 0 => new Wait(WaitReason.ClaimInUse, RequeueBlocked),
 
             // Rule 6: build and create. Rule 2: fixed name, never generateName.
             NoPod => new CreatePod(PodBuilder.Build(singleton), IsRestart: singleton.Status?.PodName is not null),
@@ -208,8 +274,10 @@ public static class SingletonReconciler
     /// human (rule 3). With recovery: wait for Kubernetes to evict the pod (its
     /// node.kubernetes.io/unreachable toleration runs out), then for its deletion deadline
     /// (deletionTimestamp, which includes the grace period) plus the timeout, then force-delete it
-    /// (UID-guarded) so the normal path recreates it on a healthy node. The timeout is a delay, not
-    /// proof the containers stopped: a partitioned kubelet never sees the deletion.
+    /// (UID-guarded) so the normal path recreates it on a healthy node. A pod deleted before the
+    /// loss, rather than evicted, also waits until the loss plus its toleration plus the timeout.
+    /// The timeout is a delay, not proof the containers stopped: a partitioned kubelet never sees
+    /// the deletion.
     /// </summary>
     private static ReconcileAction? NodeStep(V1Singleton singleton, PodState pod, NodeState node, NodeLossRecoveryPolicy policy, DateTime now)
     {
@@ -257,6 +325,23 @@ public static class SingletonReconciler
                 : new Wait(WaitReason.NodeLostAwaitingEviction, RequeueBlocked));
         }
 
+        // Already force-deleted (by a human, or by us on an earlier pass): the object only waits for
+        // its finalizers, and another force-delete would change nothing.
+        if (target.Metadata.DeletionGracePeriodSeconds == 0)
+        {
+            return Step(new Wait(WaitReason.PodTerminating, RequeueTerminating));
+        }
+
+        // A pod deleted before its node was lost (a spec change, kubectl delete) was not evicted:
+        // its deletion deadline says nothing about the partition, and its containers may still run
+        // there. It waits as long as an eviction would have taken, so the delay after the loss is
+        // the same either way; a pod Kubernetes would never evict is never force-deleted.
+        var evicted = EvictedByTaintManager(target);
+        if (!evicted && NeverEvictedWhenUnreachable(target))
+        {
+            return Step(new Wait(WaitReason.NodeLostNeverEvicted, RequeueBlocked));
+        }
+
         // deletionTimestamp comes from the API server's clock, now from ours; the timeout absorbs
         // the skew. The creation floor keeps a pod pinned to the lost node (tolerationSeconds: 0,
         // timeoutSeconds: 0) from being created and force-deleted in a tight loop: a force-delete
@@ -265,6 +350,11 @@ public static class SingletonReconciler
         if (target.Metadata.CreationTimestamp is { } created && created + policy.Timeout > deadline)
         {
             deadline = created + policy.Timeout;
+        }
+
+        if (!evicted && since + UnreachableToleration(target) + policy.Timeout > deadline)
+        {
+            deadline = since + UnreachableToleration(target) + policy.Timeout;
         }
 
         if (now >= deadline)
@@ -281,14 +371,48 @@ public static class SingletonReconciler
     /// limit, so Kubernetes never evicts it from a lost node. A key-less Exists toleration matches
     /// every taint; Equal (the default operator) matches only the taint's empty value.
     /// </summary>
-    public static bool NeverEvictedWhenUnreachable(V1Pod pod) =>
-        pod.Spec?.Tolerations?.Any(t =>
-            t.TolerationSeconds is null
-            && (string.IsNullOrEmpty(t.Effect) || t.Effect == "NoExecute")
-            && (string.IsNullOrEmpty(t.Key)
-                ? t.OperatorProperty == "Exists"
-                : t.Key == UnreachableTaint
-                    && (t.OperatorProperty == "Exists" || (t.OperatorProperty is null or "" or "Equal" && string.IsNullOrEmpty(t.Value))))) == true;
+    public static bool NeverEvictedWhenUnreachable(V1Pod pod)
+    {
+        // As the taint manager decides: a time limit on any matching toleration wins (the smallest
+        // one applies); only when every matching toleration is unlimited does the pod stay forever.
+        var matching = pod.Spec?.Tolerations?.Where(ToleratesUnreachable).ToList() ?? [];
+        return matching.Count > 0 && matching.All(t => t.TolerationSeconds is null);
+    }
+
+    /// <summary>
+    /// How long Kubernetes lets the pod stay on an unreachable node before evicting it: the smallest
+    /// tolerationSeconds among the tolerations that match node.kubernetes.io/unreachable (NoExecute),
+    /// or zero when none sets one (without a matching toleration the taint manager evicts at once).
+    /// Tolerations without a time limit are <see cref="NeverEvictedWhenUnreachable"/>'s concern.
+    /// </summary>
+    public static TimeSpan UnreachableToleration(V1Pod pod)
+    {
+        var seconds = pod.Spec?.Tolerations?
+            .Where(t => t.TolerationSeconds is not null && ToleratesUnreachable(t))
+            .Select(t => Math.Max(t.TolerationSeconds!.Value, 0))
+            .DefaultIfEmpty(0)
+            .Min() ?? 0;
+        return TimeSpan.FromSeconds(seconds);
+    }
+
+    /// <summary>
+    /// True when the toleration matches the node.kubernetes.io/unreachable NoExecute taint. A
+    /// key-less Exists toleration matches every taint; Equal (the default operator) matches only
+    /// the taint's empty value.
+    /// </summary>
+    private static bool ToleratesUnreachable(V1Toleration t) =>
+        (string.IsNullOrEmpty(t.Effect) || t.Effect == "NoExecute")
+        && (string.IsNullOrEmpty(t.Key)
+            ? t.OperatorProperty == "Exists"
+            : t.Key == UnreachableTaint
+                && (t.OperatorProperty == "Exists" || (t.OperatorProperty is null or "" or "Equal" && string.IsNullOrEmpty(t.Value))));
+
+    /// <summary>
+    /// True when the taint manager deleted the pod (its DisruptionTarget condition), as opposed to
+    /// a delete that came from anyone else.
+    /// </summary>
+    public static bool EvictedByTaintManager(V1Pod pod) =>
+        pod.Status?.Conditions?.Any(c => c.Type == "DisruptionTarget" && c.Status == "True" && c.Reason == "DeletionByTaintManager") == true;
 
     private const string UnreachableTaint = "node.kubernetes.io/unreachable";
 

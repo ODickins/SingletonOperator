@@ -16,11 +16,22 @@ public sealed class NodeLossTests
     /// <summary>Our pod on the lost node, evicted: deletionTimestamp <paramref name="deletedAgo"/> before Now (negative: still in its grace period).</summary>
     private static V1Pod Evicted(V1Singleton s, TimeSpan deletedAgo, TimeSpan? createdAgo = null)
     {
+        var pod = Deleted(s, deletedAgo, createdAgo);
+        pod.Status.Conditions.Add(new V1PodCondition { Type = "DisruptionTarget", Status = "True", Reason = "DeletionByTaintManager" });
+        return pod;
+    }
+
+    /// <summary>Our pod on the lost node, deleted by someone other than the taint manager.</summary>
+    private static V1Pod Deleted(V1Singleton s, TimeSpan deletedAgo, TimeSpan? createdAgo = null)
+    {
         var pod = PodOn(s);
         pod.Metadata.DeletionTimestamp = Now - deletedAgo;
         pod.Metadata.CreationTimestamp = createdAgo is { } c ? Now - c : null;
         return pod;
     }
+
+    private static V1Toleration Unreachable(long? seconds, string? key = "node.kubernetes.io/unreachable", string op = "Exists") =>
+        new() { Key = key, OperatorProperty = op, Effect = "NoExecute", TolerationSeconds = seconds };
 
     private static V1Pod PodOn(V1Singleton s, string node = NodeName, bool ready = false)
     {
@@ -156,6 +167,75 @@ public sealed class NodeLossTests
             .Should().BeOfType<ForceDeletePod>();
     }
 
+    [Fact]
+    public void A_pod_deleted_before_the_node_was_lost_waits_its_toleration_plus_the_timeout_from_the_loss()
+    {
+        // Deleted (e.g. a spec change) ten minutes ago, then the node was lost: its deletion deadline
+        // says nothing about the partition, so it waits as long as an eviction would have.
+        var s = Singleton();
+        var raw = Deleted(s, TimeSpan.FromMinutes(10));
+        raw.Spec.Tolerations = [Unreachable(300)];
+
+        var pod = new PodTerminating(raw);
+        var action = Decide(s, pod, LostFor(TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(50)), On);
+        action.Value.Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(10)));
+        Compute(s, pod, NoStorage, action, Now).Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
+            && c.Message == $"Node {NodeName} is not responding and the pod was being deleted when it was lost; it will be force-deleted and recreated elsewhere once its unreachable toleration plus the node-loss recovery timeout has passed since the loss.");
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromMinutes(6)), On).Value
+            .Should().BeOfType<ForceDeletePod>();
+    }
+
+    [Fact]
+    public void The_same_pod_evicted_by_kubernetes_is_force_deleted_after_its_deletion_deadline()
+    {
+        var s = Singleton();
+        var raw = Evicted(s, TimeSpan.FromMinutes(10));
+        raw.Spec.Tolerations = [Unreachable(300)];
+
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromMinutes(1)), On).Value
+            .Should().BeOfType<ForceDeletePod>();
+    }
+
+    [Fact]
+    public void A_deleted_pod_that_kubernetes_would_never_evict_is_never_force_deleted()
+    {
+        var s = Singleton();
+        var raw = Deleted(s, TimeSpan.FromDays(1));
+        raw.Spec.Tolerations = [Unreachable(null)];
+
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromDays(1)), On).Value
+            .Should().Be(new Wait(WaitReason.NodeLostNeverEvicted, SingletonReconciler.RequeueBlocked));
+    }
+
+    [Fact]
+    public void A_pod_already_force_deleted_is_not_force_deleted_again()
+    {
+        var s = Singleton();
+        var raw = Evicted(s, TimeSpan.FromMinutes(10));
+        raw.Metadata.DeletionGracePeriodSeconds = 0;
+
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromMinutes(20)), On).Value
+            .Should().Be(new Wait(WaitReason.PodTerminating, SingletonReconciler.RequeueTerminating));
+    }
+
+    [Fact]
+    public void Unreachable_toleration_is_the_smallest_matching_time_limit()
+    {
+        var s = Singleton();
+        var pod = PodOn(s);
+
+        SingletonReconciler.UnreachableToleration(pod).Should().Be(TimeSpan.Zero, "no toleration: evicted at once");
+
+        pod.Spec.Tolerations = [Unreachable(300), Unreachable(120), Unreachable(null)];
+        SingletonReconciler.UnreachableToleration(pod).Should().Be(TimeSpan.FromSeconds(120));
+
+        pod.Spec.Tolerations = [Unreachable(300), Unreachable(60, key: null)];
+        SingletonReconciler.UnreachableToleration(pod).Should().Be(TimeSpan.FromSeconds(60), "a key-less Exists toleration matches every taint");
+
+        pod.Spec.Tolerations = [Unreachable(300), Unreachable(10, key: "node.kubernetes.io/not-ready")];
+        SingletonReconciler.UnreachableToleration(pod).Should().Be(TimeSpan.FromSeconds(300), "a toleration for another taint does not count");
+    }
+
     [Theory]
     [InlineData("node.kubernetes.io/unreachable", "Exists", null, "NoExecute", null, true)]
     [InlineData("node.kubernetes.io/unreachable", null, null, null, null, true)]
@@ -175,6 +255,22 @@ public sealed class NodeLossTests
         SingletonReconciler.NeverEvictedWhenUnreachable(pod).Should().Be(never);
         Decide(s, new PodRunning(pod), LostFor(TimeSpan.FromDays(1)), On).Value.Should().Be(
             new Wait(never ? WaitReason.NodeLostNeverEvicted : WaitReason.NodeLostAwaitingEviction, SingletonReconciler.RequeueBlocked));
+    }
+
+    [Fact]
+    public void A_time_limit_on_any_matching_toleration_means_eviction()
+    {
+        // The taint manager uses the smallest limit; an unlimited toleration does not override it.
+        var s = Singleton();
+        var pod = PodOn(s);
+        pod.Spec.Tolerations =
+        [
+            new V1Toleration { OperatorProperty = "Exists" },
+            new V1Toleration { Key = "node.kubernetes.io/unreachable", OperatorProperty = "Exists", Effect = "NoExecute", TolerationSeconds = 300 },
+        ];
+
+        SingletonReconciler.NeverEvictedWhenUnreachable(pod).Should().BeFalse();
+        SingletonReconciler.UnreachableToleration(pod).Should().Be(TimeSpan.FromSeconds(300));
     }
 
     [Fact]

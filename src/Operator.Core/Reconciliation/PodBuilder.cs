@@ -26,7 +26,9 @@ public static class PodBuilder
     /// policy) are excluded because changing them cannot change the pod. The input is
     /// canonicalised (object keys sorted, nulls dropped) and the hash does not include what the
     /// operator injects, so upgrading the operator never restarts existing pods; injection changes
-    /// in a new version reach a pod the next time it is recreated.
+    /// in a new version reach a pod the next time it is recreated. The one exception: a Singleton
+    /// still using the removed spec.storage restarts once on upgrade, because its translation
+    /// (<see cref="LegacyStorage"/>) adds volume claims and volumeMounts to the hashed input.
     /// </summary>
     public static string TemplateHash(V1Singleton singleton)
     {

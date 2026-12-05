@@ -11,7 +11,12 @@ public static class StatusCalculator
     /// Status after <paramref name="executed"/> has been carried out successfully against the
     /// observed <paramref name="pod"/> and <paramref name="claims"/>.
     /// </summary>
-    public static V1SingletonStatus Compute(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, ReconcileAction executed, DateTime now)
+    public static V1SingletonStatus Compute(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, ReconcileAction executed, DateTime now) =>
+        Compute(singleton, pod, claims, [], executed, now);
+
+    /// <inheritdoc cref="Compute(V1Singleton, PodState, IReadOnlyList{ObservedClaim}, ReconcileAction, DateTime)"/>
+    /// <param name="podsInNamespace">The pods Decide was given, to name the pod that holds a claim.</param>
+    public static V1SingletonStatus Compute(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1Pod> podsInNamespace, ReconcileAction executed, DateTime now)
     {
         now = WholeSeconds(now);
         var previous = singleton.Status ?? new V1SingletonStatus();
@@ -60,7 +65,7 @@ public static class StatusCalculator
 
         var conditions = new List<V1Condition>
         {
-            Condition(previous, Conditions.Ready, ReadyCondition(singleton.Metadata.Name, pod, claims, executed, failures), singleton, now),
+            Condition(previous, Conditions.Ready, ReadyCondition(singleton, pod, claims, podsInNamespace, executed, failures), singleton, now),
             Condition(previous, Conditions.PodScheduled, ScheduledCondition(executed is CreatePod ? null : podObject), singleton, now),
             Condition(previous, Conditions.StorageBound, StorageCondition(claims, executed), singleton, now),
         };
@@ -202,8 +207,9 @@ public static class StatusCalculator
 
     private readonly record struct Cond(bool Status, string Reason, string Message);
 
-    private static Cond ReadyCondition(string singletonName, PodState pod, IReadOnlyList<ObservedClaim> claims, ReconcileAction executed, int failures)
+    private static Cond ReadyCondition(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1Pod> podsInNamespace, ReconcileAction executed, int failures)
     {
+        var singletonName = singleton.Metadata.Name;
         if (executed is Wait { Reason: WaitReason.DuplicateClaimName })
         {
             return new(false, "DuplicateClaimName", "Two volumeClaims entries resolve to the same claim name (claimName, or <singleton>-<metadata.name>). Give each its own claim.");
@@ -211,6 +217,12 @@ public static class StatusCalculator
 
         if (claims.Select(c => c.State.Value).OfType<PvcForeign>().FirstOrDefault() is { } f)
         {
+            if (SingletonReconciler.ForeignOwner(f.Claim) is { } owner)
+            {
+                return new(false, "ClaimOwnedElsewhere",
+                    $"Claim {f.Claim.Metadata.Name} is owned by {owner.Kind} {owner.Name}; deleting that owner would delete the claim. Remove the owner reference (for a StatefulSet: delete it with --cascade=orphan) before this Singleton can use it.");
+            }
+
             // Only an unlabelled claim may be handed over; relabelling another Singleton's claim
             // would put two pods on one volume.
             var message = f.Claim.Metadata.Labels?.TryGetValue(SingletonLabel, out var other) == true
@@ -227,6 +239,13 @@ public static class StatusCalculator
         if (executed is Wait { Reason: WaitReason.BackOff })
         {
             return new(false, "BackOff", $"The pod failed {failures} times in a row; the replacement waits until status.backoffUntil.");
+        }
+
+        if (executed is Wait { Reason: WaitReason.ClaimInUse })
+        {
+            return SingletonReconciler.ClaimUsers(singleton, podsInNamespace) is [var user, ..]
+                ? new(false, "ClaimInUse", $"Claim {user.ClaimName} is used by pod {user.PodName}; the pod is created once nothing else uses it.")
+                : new(false, "ClaimInUse", "A claim is used by another pod; the pod is created once nothing else uses it.");
         }
 
         return pod switch
@@ -261,6 +280,8 @@ public static class StatusCalculator
                 $"Node {node} is not responding; waiting for Kubernetes to evict the pod, then it will be force-deleted and recreated elsewhere."),
             Wait { Reason: WaitReason.NodeLostNeverEvicted } => new Cond(false, "NodeLost",
                 $"Node {node} is not responding, but the pod tolerates node.kubernetes.io/unreachable indefinitely, so Kubernetes will never evict it and it will not be recovered."),
+            Wait { Reason: WaitReason.NodeLostRecoveryPending } when pod.Value is PodTerminating t && !SingletonReconciler.EvictedByTaintManager(t.Pod) => new Cond(false, "NodeLost",
+                $"Node {node} is not responding and the pod was being deleted when it was lost; it will be force-deleted and recreated elsewhere once its unreachable toleration plus the node-loss recovery timeout has passed since the loss."),
             Wait { Reason: WaitReason.NodeLostRecoveryPending } => new Cond(false, "NodeLost",
                 $"Node {node} is not responding and the pod has been evicted; it will be force-deleted and recreated elsewhere once its deletion deadline plus the node-loss recovery timeout has passed."),
             ForceDeletePod f => new Cond(false, "NodeLost",
@@ -315,7 +336,9 @@ public static class StatusCalculator
     /// <summary>The condition of one claim, ranked (lowest is worst).</summary>
     private static (Cond Cond, int Rank) ClaimCondition(ObservedClaim observed) => observed.State switch
     {
-        PvcForeign => (new(false, "ClaimNameConflict", "The claim exists and is not managed by this Singleton."), 0),
+        PvcForeign f => SingletonReconciler.ForeignOwner(f.Claim) is { } owner
+            ? (new(false, "ClaimOwnedElsewhere", $"The claim is owned by {owner.Kind} {owner.Name}."), 0)
+            : (new(false, "ClaimNameConflict", "The claim exists and is not managed by this Singleton."), 0),
         PvcTerminating => (new(false, "ClaimTerminating", "The claim is being deleted."), 1),
         PvcMissing => (new(false, "ClaimMissing", "The claim does not exist yet."), 2),
         PvcPending p => (new(false, "ClaimPending", "The claim is not bound yet." + ClaimDrift(observed.Volume, p.Claim)), 3),

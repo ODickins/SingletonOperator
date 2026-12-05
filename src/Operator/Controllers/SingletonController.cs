@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -39,6 +40,12 @@ public sealed partial class SingletonController(
     NodeLossRecoveryPolicy recoveryDefaults,
     ILogger<SingletonController> logger) : IEntityController<V1Singleton>
 {
+    /// <summary>
+    /// The generation each Singleton last got the StorageFieldRemoved warning for, so it is published
+    /// once per spec version and operator process rather than on every reconcile. Keyed by UID.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, long> StorageWarned = new(StringComparer.Ordinal);
+
     private readonly EventPublisher _publish = eventPublisherFactory.Create();
 
     public async Task<ReconciliationResult<V1Singleton>> ReconcileAsync(V1Singleton singleton, CancellationToken cancellationToken)
@@ -90,10 +97,10 @@ public sealed partial class SingletonController(
     {
         // A Singleton still using the removed spec.storage is reconciled as its translation.
         var singleton = LegacyStorage.Effective(stored);
-        if (LegacyStorage.IsUsed(stored))
+        if (LegacyStorage.IsUsed(stored) && FirstStorageWarning(stored.Uid(), stored.Generation() ?? 0))
         {
             await PublishAsync(singleton, "StorageFieldRemoved",
-                "spec.storage has been removed: move it to volumeClaims, volumeMounts and persistentVolumeClaimRetentionPolicy (see the README).",
+                "spec.storage has been removed: move it to volumeClaims, volumeMounts and persistentVolumeClaimRetentionPolicy (see docs/declaring-a-singleton.md#migrating-from-specstorage).",
                 EventType.Warning, cancellationToken);
         }
 
@@ -110,11 +117,12 @@ public sealed partial class SingletonController(
         }
 
         var podState = SingletonReconciler.ObservePod(singleton, pod);
-        var unreferenced = await ObserveUnreferencedClaimsAsync(singleton, podState, cancellationToken);
+        var unreferenced = await ObserveUnreferencedClaimsAsync(singleton, cancellationToken);
+        var podsInNamespace = await ObservePodsAsync(singleton, podState, cancellationToken);
         var nodeState = await ObserveNodeAsync(pod, cancellationToken);
 
         // Decide.
-        var action = SingletonReconciler.Decide(singleton, podState, claims, unreferenced, nodeState, recoveryDefaults, clock.GetUtcNow().UtcDateTime);
+        var action = SingletonReconciler.Decide(singleton, podState, claims, unreferenced, podsInNamespace, nodeState, recoveryDefaults, clock.GetUtcNow().UtcDateTime);
         var actionName = action.Value?.GetType().Name ?? "none";
         LogDecision(name, ns, actionName);
 
@@ -130,12 +138,58 @@ public sealed partial class SingletonController(
         // Record and requeue.
         var requeue = outcome switch
         {
-            Applied => await RecordAsync(singleton, podState, claims, action, cancellationToken),
+            Applied => await RecordAsync(singleton, podState, claims, podsInNamespace, action, cancellationToken),
             AlreadyChanged => SingletonReconciler.RequeueFast,
             Rejected r => await RecordRejectionAsync(singleton, r, cancellationToken),
         };
 
         return ReconciliationResult<V1Singleton>.Success(stored, requeue);
+    }
+
+    /// <summary>True the first time this process sees <paramref name="generation"/> of the Singleton.</summary>
+    private static bool FirstStorageWarning(string uid, long generation)
+    {
+        while (true)
+        {
+            if (!StorageWarned.TryGetValue(uid, out var seen))
+            {
+                if (StorageWarned.TryAdd(uid, generation))
+                {
+                    return true;
+                }
+            }
+            else if (seen == generation)
+            {
+                return false;
+            }
+            else if (StorageWarned.TryUpdate(uid, generation, seen))
+            {
+                return true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The pods in the namespace, read only when a pod is about to be created for a Singleton with
+    /// claims: no pod is created while another one still mounts a claim. Best-effort, like the node
+    /// read: admission (where enabled) already stops a claim moving between Singletons.
+    /// </summary>
+    private async Task<IReadOnlyList<V1Pod>> ObservePodsAsync(V1Singleton singleton, PodState pod, CancellationToken ct)
+    {
+        if (pod.Value is not NoPod || PodBuilder.Volumes(singleton).Count == 0)
+        {
+            return [];
+        }
+
+        try
+        {
+            return [.. await client.ListAsync<V1Pod>(singleton.Namespace(), cancellationToken: ct)];
+        }
+        catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
+        {
+            LogPodListFailed(e, singleton.Name(), singleton.Namespace());
+            return [];
+        }
     }
 
     /// <summary>
@@ -219,7 +273,9 @@ public sealed partial class SingletonController(
                 case ForceDeletePod f:
                     await ForceDeletePodAsync(f.Pod, ct);
                     await PublishAsync(singleton, "NodeLost",
-                        $"Node {f.NodeName} not responding since {f.LostSince.ToString("u", CultureInfo.InvariantCulture)}; pod {f.Pod.Name()} was evicted and its deletion deadline {f.Pod.Metadata.DeletionTimestamp?.ToString("u", CultureInfo.InvariantCulture)} plus the timeout has passed, so it was force-deleted (nodeLossRecovery) and is recreated on another node",
+                        SingletonReconciler.EvictedByTaintManager(f.Pod)
+                            ? $"Node {f.NodeName} not responding since {f.LostSince.ToString("u", CultureInfo.InvariantCulture)}; pod {f.Pod.Name()} was evicted and its deletion deadline {f.Pod.Metadata.DeletionTimestamp?.ToString("u", CultureInfo.InvariantCulture)} plus the timeout has passed, so it was force-deleted (nodeLossRecovery) and is recreated on another node"
+                            : $"Node {f.NodeName} not responding since {f.LostSince.ToString("u", CultureInfo.InvariantCulture)}; pod {f.Pod.Name()} was deleted before the node was lost, and its deletion deadline {f.Pod.Metadata.DeletionTimestamp?.ToString("u", CultureInfo.InvariantCulture)} and its unreachable toleration after the loss, each plus the timeout, have passed, so it was force-deleted (nodeLossRecovery) and is recreated on another node",
                         EventType.Warning, ct);
                     return new Applied();
 
@@ -258,7 +314,7 @@ public sealed partial class SingletonController(
     private async Task ForceDeletePodAsync(V1Pod pod, CancellationToken ct)
     {
         // Only reached when the Singleton opted into node-loss recovery, the node is lost, the pod was
-        // evicted, and the deletion deadline plus the timeout has passed. Grace period 0 removes the
+        // evicted (or deleted before the loss), and its deadline plus the timeout has passed. Grace period 0 removes the
         // object without waiting for the (unreachable) kubelet; the UID precondition still
         // guarantees only this exact pod is removed.
         await client.ApiClient.CoreV1.DeleteNamespacedPodAsync(
@@ -270,11 +326,11 @@ public sealed partial class SingletonController(
 
     /// <summary>
     /// Claims labelled for this Singleton that no current volumeClaims entry refers to. Only needed to
-    /// release them under Retain, once the pod is settled; best-effort, like the node read.
+    /// release them under Retain; best-effort, like the node read.
     /// </summary>
-    private async Task<IReadOnlyList<V1PersistentVolumeClaim>> ObserveUnreferencedClaimsAsync(V1Singleton singleton, PodState pod, CancellationToken ct)
+    private async Task<IReadOnlyList<V1PersistentVolumeClaim>> ObserveUnreferencedClaimsAsync(V1Singleton singleton, CancellationToken ct)
     {
-        if (!PvcBuilder.RetainOnDelete(singleton) || pod.Value is not PodRunning)
+        if (!PvcBuilder.RetainOnDelete(singleton) || singleton.Metadata.DeletionTimestamp is not null)
         {
             return [];
         }
@@ -315,10 +371,10 @@ public sealed partial class SingletonController(
         await client.ApiClient.CoreV1.PatchNamespacedPersistentVolumeClaimAsync(patch, o.Claim.Name(), o.Claim.Namespace(), cancellationToken: ct);
     }
 
-    private async Task<TimeSpan> RecordAsync(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, ReconcileAction action, CancellationToken ct)
+    private async Task<TimeSpan> RecordAsync(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1Pod> podsInNamespace, ReconcileAction action, CancellationToken ct)
     {
         var now = clock.GetUtcNow().UtcDateTime;
-        var written = await WriteStatusAsync(singleton, s => StatusCalculator.Compute(LegacyStorage.Effective(s), pod, claims, action, now), ct);
+        var written = await WriteStatusAsync(singleton, s => StatusCalculator.Compute(LegacyStorage.Effective(s), pod, claims, podsInNamespace, action, now), ct);
         if (action.Value is DeletePod { Reason: DeleteReason.Terminated } && written is { BackoffUntil: { } until })
         {
             // Once per back-off step, when it starts; waiting reconciles stay quiet.
@@ -440,6 +496,9 @@ public sealed partial class SingletonController(
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to list the claims of Singleton {Name} in {Namespace}; unreferenced claims are not released this time")]
     private partial void LogClaimListFailed(Exception e, string name, string @namespace);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to list the pods in {Namespace} for Singleton {Name}; claims are not checked for other users this time")]
+    private partial void LogPodListFailed(Exception e, string name, string @namespace);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to publish event {Reason}")]
     private partial void LogEventFailed(Exception e, string reason);

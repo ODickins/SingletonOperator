@@ -20,7 +20,7 @@ The code is split into two projects:
         ┌─────────────────────┐ requeue ┌──────────────────────┐
         │ SingletonController │◄────────┤ OwnedResourceWatcher │
         └────────┬────────────┘         └──────────────────────┘
-                 │ 1. observe: Singleton, pod, claims, node
+                 │ 1. observe: Singleton, pod, claims, node (and other pods)
                  ▼
         ┌──────────────────────────────┐
         │ SingletonReconciler.Decide   │  (Operator.Core, pure)
@@ -58,8 +58,12 @@ Each reconcile of a Singleton goes through four steps.
 - **Pod:** the pod with the Singleton's name, as one of `NoPod`, `PodRunning`, `PodDrifted` (built from an older spec), `PodFailed` (finished), `PodTerminating` or `PodForeign` (not ours).
 - **Claims:** one per `volumeClaims` entry, as one of `PvcMissing`, `PvcPending`, `PvcBound`, `PvcTerminating` or `PvcForeign`.
 - **Node:** the pod's node, as one of `NodeNotChecked`, `NodeReachable` or `NodeLost`. The node is only read when the pod is not ready, so the common case costs no extra request.
+- **Other pods:** only when there is no pod and the Singleton has claims, the pods in the namespace, to find any other pod that still mounts one of its claims.
+- **Unreferenced claims:** only under `whenDeleted: Retain`, the claims labelled for the Singleton that no `volumeClaims` entry refers to any more.
 
-A pod or claim counts as **ours** only if it carries the `odickins.github.io/singleton` label with the Singleton's name. A pod must also have a controller owner reference with the Singleton's UID.
+The last three reads are best effort: if one fails, it is logged and the reconcile goes on without it.
+
+A pod or claim counts as **ours** only if it carries the `odickins.github.io/singleton` label with the Singleton's name. A pod must also have a controller owner reference with the Singleton's UID. A claim with an owner reference to anything other than a Singleton is never ours (`PvcForeign`), because deleting that owner would delete the claim.
 
 ### 2. Decide
 
@@ -68,11 +72,11 @@ A pod or claim counts as **ours** only if it carries the `odickins.github.io/sin
 | Action | When |
 |---|---|
 | `CreatePvc` | A claim is missing. Claims come before the pod that mounts them. |
-| `SetPvcOwnership` | A claim's owner reference does not match `persistentVolumeClaimRetentionPolicy`. |
-| `CreatePod` | There is no pod, and no back-off is in force. |
+| `SetPvcOwnership` | A claim's owner reference does not match `persistentVolumeClaimRetentionPolicy`. Under `Retain`, also an unreferenced claim that still has our owner reference, but only in place of a `Wait` or `UpdateStatus`, so it never holds up the pod. |
+| `CreatePod` | There is no pod, no back-off is in force, and no other pod uses one of the claims. |
 | `DeletePod` | The pod has finished, or was built from an older spec (Recreate). |
-| `ForceDeletePod` | Node-loss recovery (opt-in): the pod was evicted from an unreachable node and its deletion deadline plus `timeoutSeconds` has passed. See [Node-loss recovery](#node-loss-recovery). |
-| `Wait` | Nothing to do now: a terminating pod, a back-off, a name clash, or steady state. Each `Wait` has a reason and a requeue delay. |
+| `ForceDeletePod` | Node-loss recovery (opt-in): the pod was deleted on an unreachable node and its deadline has passed. See [Node-loss recovery](#node-loss-recovery). |
+| `Wait` | Nothing to do now: a terminating pod, a back-off, a name clash, a claim another pod still uses, or steady state. Each `Wait` has a reason and a requeue delay. |
 | `UpdateStatus` | The cluster is as desired; only the status is stale. |
 
 Every `switch` over these unions is exhaustive with no default case. Adding a new state or action is a compile error until every decision handles it.
@@ -93,7 +97,7 @@ The controller carries out the action:
 |---|---|
 | Something just changed | 2s |
 | A pod or claim is terminating | 5s |
-| Blocked (name clash, lost node) | 30s |
+| Blocked (name clash, claim in use, lost node) | 30s |
 | Steady | 5 minutes |
 | Back-off | until `status.backoffUntil` |
 
@@ -111,7 +115,7 @@ The pod carries an `odickins.github.io/template-hash` annotation. The hash cover
 
 - The input is canonicalised (keys sorted, nulls dropped), so reordering fields changes nothing.
 - Claim-only settings (size, class, retention policy) are left out, because they cannot change the pod.
-- What the operator injects is left out too. Upgrading the operator never restarts existing pods; changes to what it injects reach a pod the next time it is recreated.
+- What the operator injects is left out too. Upgrading the operator never restarts existing pods; changes to what it injects reach a pod the next time it is recreated. The one exception is a Singleton still using the removed `spec.storage`: its translation adds `volumeClaims` entries and `volumeMounts` to the hashed input, so its pod is recreated once on upgrade.
 
 A pod whose annotation does not match the desired hash is `PodDrifted`, which leads to `DeletePod` and then `CreatePod` (Recreate).
 
@@ -122,8 +126,9 @@ KubeOps watches `Singleton` objects. `OwnedResourceWatcher<T>` also watches Pods
 ## Storage
 
 - Claims are created before the pod and are never edited afterwards. Differences between the `volumeClaims` entry and the claim are reported on the `StorageBound` condition (`ClaimSpecDiffers`).
-- `whenDeleted: Delete` gives the claim an owner reference to the Singleton, so the garbage collector deletes it with the Singleton. `Retain` (the default) removes that owner reference. This also applies to claims that no current `volumeClaims` entry refers to any more.
-- An existing claim can be taken over by setting `claimName` and labelling the claim `odickins.github.io/singleton=<singleton>`. A claim labelled for another Singleton is never taken.
+- `whenDeleted: Delete` gives the claim an owner reference to the Singleton, so the garbage collector deletes it with the Singleton. `Retain` (the default) removes that owner reference. This also applies to claims that no current `volumeClaims` entry refers to any more, whatever state the pod is in.
+- An existing claim can be taken over by setting `claimName` and labelling the claim `odickins.github.io/singleton=<singleton>`. A claim with an owner reference to anything but a Singleton (for example a StatefulSet that was not deleted with `--cascade=orphan`) is refused with `ClaimOwnedElsewhere`; the operator does not remove that reference itself. A reference to another Singleton is removed when the claim is adopted.
+- Two pods must never write to one claim. The claims admission policy stops a claim's label moving straight from one Singleton to another, and before it creates a pod the operator checks that no other pod (running or terminating) mounts one of its claims; until then it waits with `ClaimInUse`.
 - `LegacyStorage` translates the removed `spec.storage` field for Singletons created before it was removed.
 
 ## Node-loss recovery
@@ -134,20 +139,26 @@ KubeOps watches `Singleton` objects. `OwnedResourceWatcher<T>` also watches Pods
 |---|---|
 | Recovery off | `Wait(NodeLost)`: report and wait for a human. |
 | Node object deleted | `Wait(PodTerminating)`: Kubernetes' pod garbage collector removes the pod. |
-| Pod not evicted yet, tolerates `node.kubernetes.io/unreachable` with no limit | `Wait(NodeLostNeverEvicted)`: it will never be evicted, so it is never recovered. |
+| Pod not evicted yet, all its tolerations matching `node.kubernetes.io/unreachable` have no limit | `Wait(NodeLostNeverEvicted)`: it will never be evicted, so it is never recovered. |
 | Pod not evicted yet | `Wait(NodeLostAwaitingEviction)`. A drifted pod waits too: deleting it ourselves would skip Kubernetes' eviction wait. |
-| Pod evicted, before the deadline | `Wait(NodeLostRecoveryPending)` until the deadline. |
-| Pod evicted, past the deadline | `ForceDeletePod`: grace period 0, UID precondition. |
+| Pod already force-deleted (grace period 0), waiting for finalizers | `Wait(PodTerminating)`: another force delete would change nothing. |
+| Pod deleted before the loss, all its tolerations matching `node.kubernetes.io/unreachable` have no limit | `Wait(NodeLostNeverEvicted)`. |
+| Pod deleted (evicted, or before the loss), before the deadline | `Wait(NodeLostRecoveryPending)` until the deadline. |
+| Pod deleted, past the deadline | `ForceDeletePod`: grace period 0, UID precondition. |
 
-The deadline is `deletionTimestamp + timeout`, and at least `creationTimestamp + timeout`. The creation floor stops a pod pinned to the lost node from being created and force-deleted in a tight loop, because a force delete does not count towards the restart back-off.
+A pod counts as evicted when it has the `DisruptionTarget` condition with reason `DeletionByTaintManager`. For an evicted pod the deadline is `deletionTimestamp + timeout`, and at least `creationTimestamp + timeout`. The creation floor stops a pod pinned to the lost node from being created and force-deleted in a tight loop, because a force delete does not count towards the restart back-off.
+
+A pod deleted before its node was lost (by a spec change, or by hand) says nothing about the partition through its `deletionTimestamp`, and its containers may still be running there. Its deadline is also at least the time the node was lost, plus its `node.kubernetes.io/unreachable` toleration (`UnreachableToleration`: the smallest matching `tolerationSeconds`, 0 when none matches), plus the timeout: the same delay an eviction would have given it.
 
 Settings come from `spec.nodeLossRecovery`, falling back field by field to the operator defaults (`NodeLossRecoveryPolicy.FromEnvironment`, set by the Helm values `nodeLossRecovery.*`).
+
 ## Admission policies
 
-The chart installs two `ValidatingAdmissionPolicy` objects (Kubernetes 1.30 or later). They back up what the operator cannot enforce by itself:
+The chart installs three `ValidatingAdmissionPolicy` objects (Kubernetes 1.30 or later). They back up what the operator cannot enforce by itself:
 
 - **Singleton spec:** `restartPolicy` must be `Always` or unset, the name is at most 63 characters, storage sizes must be positive, claim names must be unique, and a `volumeClaims` entry's name must not clash with a template volume. The operator also refuses duplicate claim names itself, because the policy is optional.
-- **Pods:** apart from the operator's own service account, nobody may add, change or remove the Singleton label or owner reference, or the template hash, and nobody may edit a Singleton pod's containers in place.
+- **Pods:** apart from the operator's own service account, nobody may add, change or remove the Singleton label or owner reference, or the template hash, and nobody may edit a Singleton pod's containers in place, including an in-place resize through `pods/resize`. `kubectl debug` (ephemeral containers) still works.
+- **Claims:** nobody may change a claim's `odickins.github.io/singleton` label from one Singleton to another in one step. Adding the label (a takeover) and removing it stay allowed.
 
 ## High availability and health
 

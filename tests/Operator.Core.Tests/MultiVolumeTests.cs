@@ -242,6 +242,52 @@ public sealed class MultiVolumeTests
             .Should().BeOfType<CreatePod>();
     }
 
+    [Theory]
+    [InlineData("terminating pod")]
+    [InlineData("foreign claim")]
+    [InlineData("back-off")]
+    [InlineData("claim in use")]
+    public void Retain_releases_unreferenced_claims_whatever_the_pod_is_waiting_for(string waitingFor)
+    {
+        var s = WithStorage(retain: false);
+        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+        SetRetain(s, retain: true);
+        var claim = Claim(s);
+        PodState pod = new NoPod();
+        IReadOnlyList<V1Pod> pods = [];
+        switch (waitingFor)
+        {
+            case "terminating pod":
+                pod = new PodTerminating(Terminating(OwnedPod(s)));
+                break;
+            case "foreign claim":
+                claim.Metadata.Labels.Clear();
+                break;
+            case "back-off":
+                s.Status = new V1SingletonStatus { PodName = Name, BackoffUntil = Now.AddMinutes(1), ConsecutiveFailures = 3 };
+                break;
+            case "claim in use":
+                var user = OwnedPod(s);
+                user.Metadata.Name = "other";
+                pods = [user];
+                break;
+        }
+
+        SingletonReconciler.Decide(s, pod, [ObservePvc(s, claim)], [stale], pods, new NodeNotChecked(), NodeLossRecoveryPolicy.Default, Now).Value
+            .Should().BeOfType<SetPvcOwnership>().Which.Should().Match<SetPvcOwnership>(o => o.Claim.Metadata.Name == "kuma-old" && !o.Owned);
+    }
+
+    [Fact]
+    public void Retain_releases_unreferenced_claims_while_a_lost_node_is_waited_on()
+    {
+        var s = WithStorage(retain: false);
+        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+        SetRetain(s, retain: true);
+
+        SingletonReconciler.Decide(s, new PodRunning(OwnedPod(s, ready: false)), [ObservePvc(s, Claim(s))], [stale], new NodeLost("node-a", Now.AddHours(-1)), NodeLossRecoveryPolicy.Default, Now).Value
+            .Should().BeOfType<SetPvcOwnership>();
+    }
+
     [Fact]
     public void Terminating_unreferenced_claims_are_skipped()
     {

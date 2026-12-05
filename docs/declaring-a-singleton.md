@@ -79,7 +79,7 @@ The entry is only used when the claim is created. The operator never edits the c
 
 What happens to the claims when the Singleton is deleted:
 
-- `whenDeleted: Retain` (default): the claims, and your data, are kept. Delete them by hand when you no longer need them.
+- `whenDeleted: Retain` (default): the claims, and your data, are kept. A new Singleton with the same name (and the same `volumeClaims` entries) takes them back, data included. Delete them by hand when you no longer need them.
 - `whenDeleted: Delete`: the claims are deleted with the Singleton.
 
 `whenScaled` is accepted so a StatefulSet's policy can be pasted in, but it has no effect: a Singleton never scales.
@@ -101,6 +101,7 @@ spec:
 ```
 
 Set `enabled: false` to opt out explicitly, so the Singleton keeps waiting for a human even if the cluster default changes.
+
 ## A full example
 
 A service with a 2Gi data volume, probes, and a Service in front of it:
@@ -183,16 +184,82 @@ A StatefulSet's `template` and `persistentVolumeClaimRetentionPolicy` can be pas
 To keep the StatefulSet's data, take over its claim:
 
 1. Delete the StatefulSet with `--cascade=orphan`, then delete its pod, so nothing uses the claim any more.
-2. Set `claimName` on the `volumeClaims` entry to the existing claim, for example `data-web-0`.
-3. Label the claim so the operator may take it over:
+
+   > **Warning:** without `--cascade=orphan`, a StatefulSet with `persistentVolumeClaimRetentionPolicy.whenDeleted: Delete` deletes its claims, and your data, with it.
+
+2. Check that nothing owns the claim any more. This must print nothing:
+
+   ```powershell
+   kubectl get pvc data-web-0 -o jsonpath='{.metadata.ownerReferences}'
+   ```
+
+   The operator refuses a claim that something other than a Singleton owns (`ClaimOwnedElsewhere`), because deleting that owner would delete the claim. It does not remove the owner reference for you.
+
+3. Set `claimName` on the `volumeClaims` entry to the existing claim, for example `data-web-0`.
+4. Label the claim so the operator may take it over:
 
    ```powershell
    kubectl label pvc data-web-0 odickins.github.io/singleton=my-service
    ```
 
-4. Apply the Singleton.
+5. Apply the Singleton.
 
-Until the claim is labelled, the Singleton reports `ClaimNameConflict` and does not start the pod. A claim already labelled for another Singleton is never taken.
+Until the claim is labelled, the Singleton reports `ClaimNameConflict` and does not start the pod. While another pod still uses the claim (for example the StatefulSet's pod, still terminating), it reports `ClaimInUse` and starts its pod once that pod is gone.
+
+A claim labelled for another Singleton cannot be relabelled for this one in one step: the admission policy denies it. Remove the label once the other Singleton no longer uses the claim, then add the new one; this Singleton still waits until no other pod uses the claim.
+
+## Migrating from `spec.storage`
+
+Earlier versions declared storage with `spec.storage`. That field has been removed. A Singleton that still uses it keeps working: the operator reads it as the equivalent `volumeClaims`, `volumeMounts` and retention policy, and publishes a `StorageFieldRemoved` warning event (once per change of the Singleton, per operator start). Its pod is recreated once when you upgrade the operator, because the translated template differs from what the old version built.
+
+Each `spec.storage` entry maps to the new fields like this:
+
+| `spec.storage[]` | Replacement |
+|---|---|
+| `name` | `volumeClaims[].metadata.name`. Keep the same name: the claim is still `<singleton>-<name>`, so the pod keeps its data. |
+| `size` | `volumeClaims[].spec.resources.requests.storage` |
+| `storageClassName` | `volumeClaims[].spec.storageClassName`, unchanged |
+| `mountPath` | A `volumeMounts` entry (`name: <name>`, `mountPath: <mountPath>`) in every container that needs the volume. The old version mounted it into every container and init container. |
+| `retainOnDelete` | `persistentVolumeClaimRetentionPolicy.whenDeleted`, which now applies to all claims of the Singleton. Use `Delete` only if every entry said `retainOnDelete: false`; otherwise `Retain` (what the operator assumes until you migrate). |
+
+For example:
+
+```yaml
+# Before
+spec:
+  storage:
+    - name: data
+      size: 2Gi
+      mountPath: /app/data
+      retainOnDelete: true
+  template:
+    spec:
+      containers:
+        - name: app
+          image: louislam/uptime-kuma:1
+
+# After
+spec:
+  volumeClaims:
+    - metadata:
+        name: data
+      spec:
+        resources:
+          requests:
+            storage: 2Gi
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+  template:
+    spec:
+      containers:
+        - name: app
+          image: louislam/uptime-kuma:1
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+```
+
+Make the whole change in one update: remove `spec.storage` and add its replacements together. The admission policy rejects any other change to the spec of a Singleton that still sets `spec.storage`. Migrating can recreate the pod once more, for example when you mount the volume only into the containers that need it.
 
 ## Next
 
