@@ -42,10 +42,16 @@ public sealed record PvcBound(V1PersistentVolumeClaim Claim);
 /// <summary>The claim is being deleted. A pod must not be started against it.</summary>
 public sealed record PvcTerminating(V1PersistentVolumeClaim Claim);
 
-/// <summary>A claim with the expected name exists but was not created for this Singleton.</summary>
+/// <summary>
+/// A claim with the expected name exists but was not created for this Singleton, or something other
+/// than a Singleton owns it.
+/// </summary>
 public sealed record PvcForeign(V1PersistentVolumeClaim Claim);
 
 public union PvcState(PvcMissing, PvcPending, PvcBound, PvcTerminating, PvcForeign);
+
+/// <summary>A pod other than the Singleton's own that mounts one of its claims.</summary>
+public sealed record ClaimUser(string ClaimName, string PodName);
 
 /// <summary>One spec.volumeClaims entry and what was observed for its claim.</summary>
 public sealed record ObservedClaim(V1SingletonVolumeClaim Volume, PvcState State);

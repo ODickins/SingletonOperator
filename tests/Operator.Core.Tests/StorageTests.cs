@@ -1,5 +1,6 @@
 using FluentAssertions;
 using k8s.Models;
+using SingletonOperator.Core.Entities;
 using SingletonOperator.Core.Reconciliation;
 using static SingletonOperator.Core.Tests.Fixtures;
 
@@ -326,5 +327,114 @@ public sealed class StorageTests
         var status = Compute(s, new NoPod(), ObservePvc(s, claim), new UpdateStatus(), Now);
 
         status.Conditions.Single(c => c.Type == SingletonConstants.Conditions.StorageBound).Reason.Should().Be("ClaimBound");
+    }
+
+    // ---- Claims owned by something other than a Singleton -----------------------------------------
+
+    [Fact]
+    public void A_claim_a_statefulset_owns_is_foreign_and_the_owner_is_named()
+    {
+        var s = WithStorage();
+        var claim = Claim(s);
+        claim.Metadata.OwnerReferences = [new V1OwnerReference { ApiVersion = "apps/v1", Kind = "StatefulSet", Name = "legacy", Uid = "sts-uid" }];
+
+        var observed = ObservePvc(s, claim);
+        observed.State.Value.Should().BeOfType<PvcForeign>();
+        var action = Decide(s, new NoPod(), observed);
+        action.Value.Should().Be(new Wait(WaitReason.NameConflict, SingletonReconciler.RequeueBlocked));
+
+        var status = Compute(s, new NoPod(), observed, action, Now);
+        var ready = status.Conditions.Single(c => c.Type == SingletonConstants.Conditions.Ready);
+        ready.Reason.Should().Be("ClaimOwnedElsewhere");
+        ready.Message.Should().Be("Claim kuma-data is owned by StatefulSet legacy; deleting that owner would delete the claim. Remove the owner reference (for a StatefulSet: delete it with --cascade=orphan) before this Singleton can use it.");
+        status.Conditions.Single(c => c.Type == SingletonConstants.Conditions.StorageBound).Reason.Should().Be("ClaimOwnedElsewhere");
+    }
+
+    [Fact]
+    public void A_running_pod_is_left_alone_when_its_claim_gains_another_owner()
+    {
+        var s = WithStorage();
+        var claim = Claim(s);
+        claim.Metadata.OwnerReferences = [new V1OwnerReference { ApiVersion = "apps/v1", Kind = "StatefulSet", Name = "legacy", Uid = "sts-uid" }];
+
+        Decide(s, new PodDrifted(OwnedPod(s), "old", "new"), ObservePvc(s, claim)).Value.Should().NotBeOfType<DeletePod>();
+    }
+
+    [Fact]
+    public void A_claim_owned_by_its_own_singleton_is_still_ours()
+    {
+        var s = WithStorage(retain: false);
+        var claim = Claim(s);
+        claim.Metadata.OwnerReferences.Should().ContainSingle(o => o.Uid == Uid);
+
+        ObservePvc(s, claim).State.Value.Should().BeOfType<PvcBound>();
+        Decide(s, new NoPod(), ObservePvc(s, claim)).Value.Should().BeOfType<CreatePod>();
+    }
+
+    // ---- Claims another pod still mounts ----------------------------------------------------------
+
+    private static V1Pod PodUsing(string name, string claimName, string phase = "Running") => new()
+    {
+        Metadata = new V1ObjectMeta { Name = name, NamespaceProperty = Ns },
+        Spec = new V1PodSpec
+        {
+            Containers = [new V1Container { Name = "w", Image = "busybox" }],
+            Volumes = [new V1Volume { Name = "data", PersistentVolumeClaim = new V1PersistentVolumeClaimVolumeSource { ClaimName = claimName } }],
+        },
+        Status = new V1PodStatus { Phase = phase },
+    };
+
+    private static ReconcileAction DecideWithPods(V1Singleton s, PodState pod, IReadOnlyList<V1Pod> podsInNamespace) =>
+        SingletonReconciler.Decide(s, pod, [ObservePvc(s, Claim(s))], [], podsInNamespace, new NodeNotChecked(), NodeLossRecoveryPolicy.Default, Now);
+
+    [Fact]
+    public void A_claim_another_pod_uses_blocks_the_create()
+    {
+        var s = WithStorage();
+        IReadOnlyList<V1Pod> pods = [PodUsing("unrelated", "other-claim"), PodUsing("legacy-0", "kuma-data")];
+
+        var action = DecideWithPods(s, new NoPod(), pods);
+
+        action.Value.Should().Be(new Wait(WaitReason.ClaimInUse, SingletonReconciler.RequeueBlocked));
+        var ready = StatusCalculator.Compute(s, new NoPod(), [ObservePvc(s, Claim(s))], pods, action, Now)
+            .Conditions.Single(c => c.Type == SingletonConstants.Conditions.Ready);
+        ready.Reason.Should().Be("ClaimInUse");
+        ready.Message.Should().Be("Claim kuma-data is used by pod legacy-0; the pod is created once nothing else uses it.");
+    }
+
+    [Fact]
+    public void A_terminating_pod_still_counts_as_a_user()
+    {
+        var s = WithStorage();
+        var user = PodUsing("legacy-0", "kuma-data");
+        user.Metadata.DeletionTimestamp = Now;
+
+        DecideWithPods(s, new NoPod(), [user]).Value.Should().Be(new Wait(WaitReason.ClaimInUse, SingletonReconciler.RequeueBlocked));
+    }
+
+    [Theory]
+    [InlineData("Succeeded")]
+    [InlineData("Failed")]
+    public void A_terminal_pod_does_not_block_the_create(string phase)
+    {
+        var s = WithStorage();
+
+        DecideWithPods(s, new NoPod(), [PodUsing("legacy-0", "kuma-data", phase)]).Value.Should().BeOfType<CreatePod>();
+    }
+
+    [Fact]
+    public void The_singletons_own_pod_name_does_not_count_as_a_user()
+    {
+        var s = WithStorage();
+
+        DecideWithPods(s, new NoPod(), [PodUsing(Name, "kuma-data")]).Value.Should().BeOfType<CreatePod>();
+    }
+
+    [Fact]
+    public void Claim_users_are_only_checked_before_a_create()
+    {
+        var s = WithStorage();
+
+        DecideWithPods(s, new PodRunning(OwnedPod(s)), [PodUsing("legacy-0", "kuma-data")]).Value.Should().BeOfType<UpdateStatus>();
     }
 }

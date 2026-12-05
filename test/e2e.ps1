@@ -222,7 +222,7 @@ try {
         Wait-Until -Description 'type checking done' -TimeoutSeconds 30 -Condition {
             $checked = @((Get-Json @('get', 'validatingadmissionpolicies', '-l', "app.kubernetes.io/instance=$Release")).items |
                 Where-Object { $_.status.observedGeneration -eq $_.metadata.generation })
-            $checked.Count -eq 2
+            $checked.Count -eq 3
         }
         $warnings = kc get validatingadmissionpolicies -l "app.kubernetes.io/instance=$Release" -o 'jsonpath={.items[*].status.typeChecking.expressionWarnings}'
         Assert-True ([string]::IsNullOrWhiteSpace($warnings)) "admission policy type-check warnings: $warnings"
@@ -396,6 +396,31 @@ spec:
         $old = (New-SingletonManifest -Name 'oldfield') -replace '  volumeClaims:', '  volumeClaimTemplates:'
         $result = Invoke-AllowFailure { $old | kubectl --context $Context apply -f - }
         Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'unknown field "spec.volumeClaimTemplates"') "the old volumeClaimTemplates field was accepted: $($result.Output)"
+        # A claim cannot move straight from one Singleton to another (two pods on one volume);
+        # adding and removing the label stay allowed.
+        @"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: relabel-me
+  namespace: $TestNs
+  labels:
+    odickins.github.io/singleton: alpha
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 64Mi
+"@ | kc apply -f - | Out-Null
+        try {
+            $result = Invoke-AllowFailure { kubectl --context $Context label pvc relabel-me -n $TestNs 'odickins.github.io/singleton=beta' --overwrite }
+            Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'cannot be relabelled') "relabelling a claim from one Singleton to another was allowed: $($result.Output)"
+            kc label pvc relabel-me -n $TestNs 'odickins.github.io/singleton-' | Out-Null
+            kc label pvc relabel-me -n $TestNs 'odickins.github.io/singleton=beta' | Out-Null
+        }
+        finally {
+            kc delete pvc relabel-me -n $TestNs --ignore-not-found --wait=false | Out-Null
+        }
     }
 
     Invoke-Test 'takeover: claimName adopts a StatefulSet-style claim once labelled, data intact' {

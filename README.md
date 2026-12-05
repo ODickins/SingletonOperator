@@ -55,7 +55,7 @@ spec:
 When it fires: only when **all** of these hold.
 
 1. The pod's node is unreachable (`Ready=Unknown`). A node that reports `Ready=False` still has a working kubelet, so nothing is done.
-2. Kubernetes has evicted the pod with its normal timers, so the pod is `Terminating`. The operator never starts the eviction itself.
+2. Kubernetes has evicted the pod with its normal timers, so the pod is `Terminating`. The operator never starts the eviction itself. (A pod that was already `Terminating` when the node was lost counts too, but it also waits as long as an eviction would have: until its `node.kubernetes.io/unreachable` toleration has run out after the node was lost, **plus** `timeoutSeconds`.)
 3. The pod's deletion deadline (`deletionTimestamp`, which already includes its termination grace period) **plus** `timeoutSeconds` has passed.
 
 The operator then force-deletes the pod (grace period 0, guarded by its UID) and creates the replacement on a healthy node.
@@ -65,7 +65,7 @@ The operator then force-deletes the pod (grace period 0, guarded by its UID) and
 
 Recovery does not fire when:
 
-- the pod tolerates `node.kubernetes.io/unreachable` without a time limit, because Kubernetes never evicts it. The Singleton reports this in its `NodeLost` message;
+- every toleration of the pod that matches `node.kubernetes.io/unreachable` has no time limit (one with a limit wins), because Kubernetes never evicts it. The Singleton reports this in its `NodeLost` message;
 - Kubernetes has paused evictions, as it does during large or total zone outages;
 - the Node object has been deleted. Kubernetes' pod garbage collector removes the pod in that case, without the operator.
 
@@ -97,9 +97,9 @@ Three conditions give the detail. Each has a `reason` and a human-readable `mess
 
 | Condition | True when | Common `False` reasons |
 |---|---|---|
-| `Ready` | The pod is ready. | `PodMissing`, `PodNotReady`, `PodTerminating`, `PodTerminated`, `SpecChanged`, `BackOff`, `PodNameConflict`, `ClaimNameConflict`, `DuplicateClaimName`, `NodeLost`, `Rejected` (the API server refused the pod, e.g. an invalid template) |
+| `Ready` | The pod is ready. | `PodMissing`, `PodNotReady`, `PodTerminating`, `PodTerminated`, `SpecChanged`, `BackOff`, `PodNameConflict`, `ClaimNameConflict`, `ClaimOwnedElsewhere`, `ClaimInUse`, `DuplicateClaimName`, `NodeLost`, `Rejected` (the API server refused the pod, e.g. an invalid template) |
 | `PodScheduled` | The pod is bound to a node. | `PodMissing`, or the scheduler's own reason, e.g. `Unschedulable` |
-| `StorageBound` | Every claim is bound (or there are none: `NoStorage`). | `ClaimMissing`, `ClaimPending`, `ClaimTerminating`, `ClaimNameConflict` |
+| `StorageBound` | Every claim is bound (or there are none: `NoStorage`). | `ClaimMissing`, `ClaimPending`, `ClaimTerminating`, `ClaimNameConflict`, `ClaimOwnedElsewhere` |
 
 `StorageBound` can be `True` with reason `ClaimSpecDiffers`: the claim is bound, but `volumeClaims` asks for something different (a bigger size, another class). The operator never edits a claim, so it reports the difference instead.
 
@@ -111,7 +111,7 @@ kubectl describe sgl my-service
 
 ### Events
 
-The operator records events on the Singleton: `PodCreated`, `PodRestarted`, `PodDeleted`, `ClaimCreated`, `ClaimOwned`, `ClaimReleased`, `BackOff`, `Rejected`, `ReconcileFailed`, and `NodeLost` (a pod force-deleted by node-loss recovery).
+The operator records events on the Singleton: `PodCreated`, `PodRestarted`, `PodDeleted`, `ClaimCreated`, `ClaimOwned`, `ClaimReleased`, `BackOff`, `Rejected`, `ReconcileFailed`, `NodeLost` (a pod force-deleted by node-loss recovery), and `StorageFieldRemoved` (a warning that the Singleton still uses the removed `spec.storage`; see [Migrating from `spec.storage`](docs/declaring-a-singleton.md#migrating-from-specstorage)).
 
 ### Metrics
 

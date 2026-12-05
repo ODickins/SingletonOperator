@@ -52,11 +52,18 @@ public enum WaitReason
     /// <summary>The pod's node is lost, but the pod tolerates node.kubernetes.io/unreachable indefinitely: it is never evicted, so never recovered.</summary>
     NodeLostNeverEvicted,
 
-    /// <summary>The pod was evicted from a lost node; it is force-deleted once its deletion deadline plus the recovery timeout passes.</summary>
+    /// <summary>
+    /// The pod was evicted from (or deleted before the loss of) a lost node; it is force-deleted once
+    /// its deletion deadline plus the recovery timeout passes (for a pod that was not evicted, no
+    /// earlier than the loss plus its unreachable toleration plus the timeout).
+    /// </summary>
     NodeLostRecoveryPending,
 
     /// <summary>Two volume claims resolve to the same claim name; nothing is created until the spec is fixed.</summary>
     DuplicateClaimName,
+
+    /// <summary>Another pod still mounts one of the claims; the pod is created once nothing else uses it.</summary>
+    ClaimInUse,
 }
 
 /// <summary>Nothing to change; look again later.</summary>

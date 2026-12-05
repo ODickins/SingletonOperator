@@ -19,8 +19,9 @@ crds.install=false: the Singleton CRD must be installed separately.
 {{- end }}
 {{- if not .Values.admissionPolicy.enabled }}
 
-admissionPolicy.enabled=false: Singletons with restartPolicy != Always and hand-made pods labelled
-odickins.github.io/singleton are not rejected at admission.
+admissionPolicy.enabled=false: Singletons with restartPolicy != Always, hand-made pods labelled
+odickins.github.io/singleton and claims relabelled from one Singleton to another are not rejected
+at admission.
 {{- end }}
 {{- if .Values.nodeLossRecovery.enabledByDefault }}
 
