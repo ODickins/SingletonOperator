@@ -28,6 +28,9 @@ public static class SingletonConstants
         public const string Restarting = "Restarting";
         public const string Terminating = "Terminating";
         public const string Failed = "Failed";
+
+        /// <summary>spec.suspend is true and there is no pod.</summary>
+        public const string Suspended = "Suspended";
     }
 
     public static class Conditions

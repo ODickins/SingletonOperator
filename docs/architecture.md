@@ -74,10 +74,12 @@ A pod or claim counts as **ours** only if it carries the `odickins.github.io/sin
 | `CreatePvc` | A claim is missing. Claims come before the pod that mounts them. |
 | `SetPvcOwnership` | A claim's owner reference does not match `persistentVolumeClaimRetentionPolicy`. Under `Retain`, also an unreferenced claim that still has our owner reference, but only in place of a `Wait` or `UpdateStatus`, so it never holds up the pod. |
 | `CreatePod` | There is no pod, no back-off is in force, and no other pod uses one of the claims. |
-| `DeletePod` | The pod has finished, or was built from an older spec (Recreate). |
+| `DeletePod` | The pod has finished, was built from an older spec (Recreate), or the Singleton is suspended (`spec.suspend: true`). |
 | `ForceDeletePod` | Node-loss recovery (opt-in): the pod was deleted on an unreachable node and its deadline has passed. See [Node-loss recovery](#node-loss-recovery). |
-| `Wait` | Nothing to do now: a terminating pod, a back-off, a name clash, a claim another pod still uses, or steady state. Each `Wait` has a reason and a requeue delay. |
+| `Wait` | Nothing to do now: a terminating pod, a suspended Singleton with no pod, a back-off, a name clash, a claim another pod still uses, or steady state. Each `Wait` has a reason and a requeue delay. |
 | `UpdateStatus` | The cluster is as desired; only the status is stale. |
+
+The order matters: a pod on a lost node is handled first (node-loss rules), then a suspended Singleton's pod is deleted (before any claim check, so no claim problem can keep it running), then claims, then the pod rules. While suspended no claim or pod is created.
 
 Every `switch` over these unions is exhaustive with no default case. Adding a new state or action is a compile error until every decision handles it.
 
@@ -98,7 +100,7 @@ The controller carries out the action:
 | Something just changed | 2s |
 | A pod or claim is terminating | 5s |
 | Blocked (name clash, claim in use, lost node) | 30s |
-| Steady | 5 minutes |
+| Steady, or suspended with no pod | 5 minutes |
 | Back-off | until `status.backoffUntil` |
 
 ## Building the pod

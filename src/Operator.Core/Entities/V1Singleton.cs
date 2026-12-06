@@ -56,6 +56,11 @@ public sealed class V1SingletonSpec
     [Description("Recover automatically when the pod's node stops responding (Ready=Unknown): once Kubernetes has evicted the pod and its deletion deadline plus timeoutSeconds has passed, the pod is force-deleted so a replacement can start on another node. A pod that was already being deleted when the node was lost also waits as long as an eviction would have: the loss plus its node.kubernetes.io/unreachable toleration plus timeoutSeconds. Unset fields use the operator's defaults (Helm values nodeLossRecovery.*).")]
     [JsonPropertyName("nodeLossRecovery")]
     public V1SingletonNodeLossRecovery? NodeLossRecovery { get; set; }
+
+    /// <summary>Stop the workload without removing the Singleton (see <see cref="Reconciliation.SingletonReconciler.IsSuspended"/>).</summary>
+    [Description("Stop the workload without removing the Singleton: true deletes the pod (gracefully) and creates none until it is set back to false or removed. Claims and their data are kept. Defaults to false.")]
+    [JsonPropertyName("suspend")]
+    public bool? Suspend { get; set; }
 }
 
 public sealed class V1SingletonNodeLossRecovery
@@ -204,7 +209,7 @@ public sealed class V1SingletonStorageRequest
 public sealed class V1SingletonStatus
 {
     [AdditionalPrinterColumn(PrinterColumnPriority.StandardView, "Phase")]
-    [EnumValues("Pending", "Running", "Restarting", "Terminating", "Failed")]
+    [EnumValues("Pending", "Running", "Restarting", "Terminating", "Failed", "Suspended")]
     [JsonPropertyName("phase")]
     public string? Phase { get; set; }
 
@@ -218,6 +223,16 @@ public sealed class V1SingletonStatus
     [AdditionalPrinterColumn(PrinterColumnPriority.StandardView, "Restarts")]
     [JsonPropertyName("restartCount")]
     public int RestartCount { get; set; }
+
+    [AdditionalPrinterColumn(PrinterColumnPriority.WideView, "Node")]
+    [Description("The node the pod is bound to (shown by kubectl get -o wide).")]
+    [JsonPropertyName("nodeName")]
+    public string? NodeName { get; set; }
+
+    [AdditionalPrinterColumn(PrinterColumnPriority.WideView, "IP")]
+    [Description("The pod's IP address (shown by kubectl get -o wide).")]
+    [JsonPropertyName("podIP")]
+    public string? PodIP { get; set; }
 
     [JsonPropertyName("lastRestartTime")]
     public DateTime? LastRestartTime { get; set; }

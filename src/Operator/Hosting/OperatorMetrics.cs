@@ -15,6 +15,7 @@ public sealed class OperatorMetrics
         SingletonConstants.Phases.Restarting,
         SingletonConstants.Phases.Terminating,
         SingletonConstants.Phases.Failed,
+        SingletonConstants.Phases.Suspended,
     ];
 
     private readonly Counter _reconciles = Metrics.CreateCounter(

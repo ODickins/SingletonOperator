@@ -33,6 +33,16 @@ spec:
       name: Restarts
       priority: 0
       type: integer
+    - description: The node the pod is bound to (shown by kubectl get -o wide).
+      jsonPath: .status.nodeName
+      name: Node
+      priority: 1
+      type: string
+    - description: The pod's IP address (shown by kubectl get -o wide).
+      jsonPath: .status.podIP
+      name: IP
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       priority: 0
@@ -112,6 +122,10 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              suspend:
+                description: 'Stop the workload without removing the Singleton: true deletes the pod (gracefully) and creates none until it is set back to false or removed. Claims and their data are kept. Defaults to false.'
+                nullable: true
+                type: boolean
               template:
                 description: Template for the single pod. restartPolicy is forced to Always.
                 properties:
@@ -3514,6 +3528,10 @@ spec:
                 format: date-time
                 nullable: true
                 type: string
+              nodeName:
+                description: The node the pod is bound to (shown by kubectl get -o wide).
+                nullable: true
+                type: string
               observedGeneration:
                 format: int64
                 nullable: true
@@ -3525,6 +3543,11 @@ spec:
                 - Restarting
                 - Terminating
                 - Failed
+                - Suspended
+                nullable: true
+                type: string
+              podIP:
+                description: The pod's IP address (shown by kubectl get -o wide).
                 nullable: true
                 type: string
               podName:

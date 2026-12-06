@@ -21,6 +21,9 @@ public enum DeleteReason
 
     /// <summary>The pod was built from an outdated spec (Recreate).</summary>
     SpecChanged,
+
+    /// <summary>spec.suspend is true: the workload is stopped, not replaced.</summary>
+    Suspended,
 }
 
 /// <summary>Delete the pod, guarded by its UID so a newer pod is never hit.</summary>
@@ -64,6 +67,9 @@ public enum WaitReason
 
     /// <summary>Another pod still mounts one of the claims; the pod is created once nothing else uses it.</summary>
     ClaimInUse,
+
+    /// <summary>spec.suspend is true and there is no pod: nothing runs until it is resumed.</summary>
+    Suspended,
 }
 
 /// <summary>Nothing to change; look again later.</summary>

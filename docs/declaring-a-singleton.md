@@ -43,6 +43,7 @@ spec:
     spec: {}                      # a normal pod spec
   volumeClaims: []                # optional: the pod's persistent storage
   nodeLossRecovery: {}            # optional: opt in to recovery from a lost node
+  suspend: false                  # optional: true stops the pod and keeps everything else
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain           # optional: Retain (default) or Delete
 ```
@@ -101,6 +102,10 @@ spec:
 ```
 
 Set `enabled: false` to opt out explicitly, so the Singleton keeps waiting for a human even if the cluster default changes.
+
+### `spec.suspend`
+
+Stop the workload without removing the Singleton. Leave it out, or set `false`, and the pod runs (the default). Set `true` and the pod is stopped. See [Stopping and starting](#stopping-and-starting).
 
 ## A full example
 
@@ -176,6 +181,35 @@ A complete working example is in [`examples/uptime-kuma.yaml`](../examples/uptim
 | A `volumeClaims` entry's size, class or access modes | Nothing happens to the existing claim; `StorageBound` reports the difference. |
 | `persistentVolumeClaimRetentionPolicy` | The claims' owner references are updated. The pod is not restarted. |
 | `nodeLossRecovery` | Takes effect on the next reconcile. The pod is not restarted. |
+| `suspend` | `true` stops the pod; `false` (or removing it) starts it again. See below. |
+
+## Stopping and starting
+
+To stop a Singleton's pod without deleting the Singleton, its claims or its data, set `spec.suspend: true`:
+
+```powershell
+kubectl patch sgl my-service --type=merge -p '{"spec":{"suspend":true}}'
+```
+
+To start it again, set it back to `false` (or remove the field):
+
+```powershell
+kubectl patch sgl my-service --type=merge -p '{"spec":{"suspend":false}}'
+```
+
+While suspended:
+
+- The pod is deleted gracefully, with its own `terminationGracePeriodSeconds`, and no new pod is created. A `PodDeleted` event says the pod was stopped because the Singleton is suspended.
+- The `POD` column is cleared at once. Once the pod is gone, `status.phase` is `Suspended` and `Ready` is `False` with reason `Suspended`. If the spec has an error (for example a claim the Singleton does not own), the phase is `Failed` instead, so the error stays visible.
+- Claims and their data are kept, and `persistentVolumeClaimRetentionPolicy` still applies to them. A claim that does not exist yet is created when the Singleton is started again.
+- Changes to `spec.template` are taken up when the Singleton is started again.
+- If the pod's node is lost, node-loss handling works as usual, but the pod is not recreated.
+
+Starting again creates the pod as usual. It does not count as a restart (`restartCount` is unchanged), and any crash-loop back-off was cleared by the suspend, so the pod starts at once.
+
+If you manage Singletons with GitOps (Argo CD, Flux), set `suspend` in the source manifest: a sync that applies the manifest without it starts the pod again.
+
+A Singleton that still uses the removed `spec.storage` cannot be suspended until it is [migrated](#migrating-from-specstorage): the admission policy checks the whole spec on every spec change.
 
 ## Moving from a StatefulSet
 

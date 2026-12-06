@@ -66,4 +66,14 @@ public sealed class SpecJsonTests
 
         s.Spec.VolumeClaims.Should().BeNull();
     }
+
+    [Fact]
+    public void Suspend_is_read_from_spec_suspend_and_defaults_to_running()
+    {
+        FromYaml(Example()).Spec.Suspend.Should().BeNull("omitted means running");
+
+        var suspended = FromYaml(Example().Replace("  volumeClaims:", "  suspend: true\n  volumeClaims:", StringComparison.Ordinal));
+
+        suspended.Spec.Suspend.Should().BeTrue();
+    }
 }
