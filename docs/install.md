@@ -45,6 +45,12 @@ kubectl -n singleton-system get deploy,pods
 
 See [`values.yaml`](../charts/singleton-operator/values.yaml) for the full list.
 
+### Upgrading
+
+Upgrade the CRD with the operator (the default, `crds.install: true`, does this). If you manage the CRD yourself, apply the new one before upgrading the operator: an older CRD silently drops fields it does not know, such as `spec.suspend`, so a suspended Singleton's pod would keep running, and the operator would rewrite every Singleton's status on each pass (it also reports fields the old CRD drops, such as `status.nodeName` and `status.podIP`).
+
+Do not roll back to 0.1.0 (or any release before `spec.suspend` was added) while a Singleton has `spec.suspend: true`: those releases do not know the field and start the pod again.
+
 ### Node-loss recovery for every Singleton
 
 Node-loss recovery is opt-in per Singleton ([how it works, and what you accept](../README.md#recovering-from-a-lost-node-opt-in)). A cluster administrator can instead turn it on for every Singleton that does not set `spec.nodeLossRecovery.enabled` itself:

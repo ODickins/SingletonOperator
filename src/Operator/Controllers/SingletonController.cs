@@ -140,7 +140,7 @@ public sealed partial class SingletonController(
         {
             Applied => await RecordAsync(singleton, podState, claims, podsInNamespace, action, cancellationToken),
             AlreadyChanged => SingletonReconciler.RequeueFast,
-            Rejected r => await RecordRejectionAsync(singleton, r, cancellationToken),
+            Rejected r => await RecordRejectionAsync(singleton, r, podGone: action.Value is CreatePod, cancellationToken),
         };
 
         return ReconciliationResult<V1Singleton>.Success(stored, requeue);
@@ -176,7 +176,8 @@ public sealed partial class SingletonController(
     /// </summary>
     private async Task<IReadOnlyList<V1Pod>> ObservePodsAsync(V1Singleton singleton, PodState pod, CancellationToken ct)
     {
-        if (pod.Value is not NoPod || PodBuilder.Volumes(singleton).Count == 0)
+        // Suspended: no pod is created, so who uses the claims does not matter.
+        if (pod.Value is not NoPod || PodBuilder.Volumes(singleton).Count == 0 || SingletonReconciler.IsSuspended(singleton))
         {
             return [];
         }
@@ -264,18 +265,23 @@ public sealed partial class SingletonController(
 
                 case DeletePod d:
                     await DeletePodAsync(d.Pod, ct);
-                    await PublishAsync(singleton, "PodDeleted", d.Reason == DeleteReason.SpecChanged
-                        ? $"Deleted pod {d.Pod.Name()} because the spec changed; it will be recreated once gone"
-                        : $"Deleted pod {d.Pod.Name()} in phase {d.Pod.Status?.Phase}; it will be recreated once gone",
-                        EventType.Normal, ct);
+                    await PublishAsync(singleton, "PodDeleted", d.Reason switch
+                    {
+                        DeleteReason.SpecChanged => $"Deleted pod {d.Pod.Name()} because the spec changed; it will be recreated once gone",
+                        DeleteReason.Suspended => $"Deleted pod {d.Pod.Name()} because the Singleton is suspended (spec.suspend: true); no pod is created until it is resumed",
+                        _ => $"Deleted pod {d.Pod.Name()} in phase {d.Pod.Status?.Phase}; it will be recreated once gone",
+                    }, EventType.Normal, ct);
                     return new Applied();
 
                 case ForceDeletePod f:
                     await ForceDeletePodAsync(f.Pod, ct);
+                    var after = SingletonReconciler.IsSuspended(singleton)
+                        ? "is not recreated while the Singleton is suspended"
+                        : "is recreated on another node";
                     await PublishAsync(singleton, "NodeLost",
                         SingletonReconciler.EvictedByTaintManager(f.Pod)
-                            ? $"Node {f.NodeName} not responding since {f.LostSince.ToString("u", CultureInfo.InvariantCulture)}; pod {f.Pod.Name()} was evicted and its deletion deadline {f.Pod.Metadata.DeletionTimestamp?.ToString("u", CultureInfo.InvariantCulture)} plus the timeout has passed, so it was force-deleted (nodeLossRecovery) and is recreated on another node"
-                            : $"Node {f.NodeName} not responding since {f.LostSince.ToString("u", CultureInfo.InvariantCulture)}; pod {f.Pod.Name()} was deleted before the node was lost, and its deletion deadline {f.Pod.Metadata.DeletionTimestamp?.ToString("u", CultureInfo.InvariantCulture)} and its unreachable toleration after the loss, each plus the timeout, have passed, so it was force-deleted (nodeLossRecovery) and is recreated on another node",
+                            ? $"Node {f.NodeName} not responding since {f.LostSince.ToString("u", CultureInfo.InvariantCulture)}; pod {f.Pod.Name()} was evicted and its deletion deadline {f.Pod.Metadata.DeletionTimestamp?.ToString("u", CultureInfo.InvariantCulture)} plus the timeout has passed, so it was force-deleted (nodeLossRecovery) and {after}"
+                            : $"Node {f.NodeName} not responding since {f.LostSince.ToString("u", CultureInfo.InvariantCulture)}; pod {f.Pod.Name()} was deleted before the node was lost, and its deletion deadline {f.Pod.Metadata.DeletionTimestamp?.ToString("u", CultureInfo.InvariantCulture)} and its unreachable toleration after the loss, each plus the timeout, have passed, so it was force-deleted (nodeLossRecovery) and {after}",
                         EventType.Warning, ct);
                     return new Applied();
 
@@ -395,13 +401,14 @@ public sealed partial class SingletonController(
         };
     }
 
-    private async Task<TimeSpan> RecordRejectionAsync(V1Singleton singleton, Rejected rejected, CancellationToken ct)
+    /// <param name="podGone">The refused action was a pod create, so no pod exists (its node and IP are cleared).</param>
+    private async Task<TimeSpan> RecordRejectionAsync(V1Singleton singleton, Rejected rejected, bool podGone, CancellationToken ct)
     {
         var (name, ns) = (singleton.Name(), singleton.Namespace());
         LogRejected(name, ns, rejected.StatusCode, rejected.Message);
         await PublishAsync(singleton, "Rejected", rejected.Message, EventType.Warning, ct);
         var now = clock.GetUtcNow().UtcDateTime;
-        await WriteStatusAsync(singleton, s => StatusCalculator.Rejected(s, rejected.Message, now), ct);
+        await WriteStatusAsync(singleton, s => StatusCalculator.Rejected(s, rejected.Message, now, podGone), ct);
         return SingletonReconciler.RequeueBlocked;
     }
 

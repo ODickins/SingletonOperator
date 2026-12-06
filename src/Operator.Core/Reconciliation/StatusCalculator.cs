@@ -23,6 +23,7 @@ public static class StatusCalculator
         var name = singleton.Metadata.Name;
 
         var restarted = executed is CreatePod { IsRestart: true };
+        var suspended = SingletonReconciler.IsSuspended(singleton);
 
         var phase = singleton.Metadata.DeletionTimestamp is not null
             ? Phases.Terminating
@@ -36,16 +37,42 @@ public static class StatusCalculator
                 Wait => PhaseFromPod(pod, previous),
                 UpdateStatus => PhaseFromPod(pod, previous),
             };
-        if (claims.Any(c => c.State.Value is PvcForeign) || executed is Wait { Reason: WaitReason.DuplicateClaimName })
+        if (executed is DeletePod { Reason: DeleteReason.Suspended } && singleton.Metadata.DeletionTimestamp is null)
+        {
+            // Also when the copy this status is computed from (after a conflict) was already resumed.
+            phase = Phases.Terminating;
+        }
+        else if (suspended && singleton.Metadata.DeletionTimestamp is null)
+        {
+            // CreatePod here means a reconcile decided from a copy read before the suspend (the
+            // status is recomputed from a fresh copy on a conflict): the next reconcile deletes it.
+            if (executed is DeletePod or ForceDeletePod or CreatePod)
+            {
+                phase = Phases.Terminating;
+            }
+            else if (pod is NoPod)
+            {
+                phase = Phases.Suspended;
+            }
+
+            // Otherwise the pod's own phase stands: a foreign pod is Failed, and a pod on a lost
+            // node that nothing is deleting is not reported as stopping.
+        }
+
+        // Spec errors win over everything else, suspended included.
+        if (claims.Any(c => c.State.Value is PvcForeign)
+            || (SingletonReconciler.HasDuplicateClaimNames(singleton) && singleton.Metadata.DeletionTimestamp is null))
         {
             phase = Phases.Failed;
         }
 
+        // A terminating pod never sets PodName (it was set when the pod was created), so a pod
+        // that is still going after a suspend does not make its replacement count as a restart.
         var ownsPod = executed is CreatePod || pod switch
         {
             NoPod => false,
             PodForeign => false,
-            PodTerminating t => SingletonReconciler.IsOwnPod(t.Pod.Metadata, singleton),
+            PodTerminating => false,
             PodFailed => true,
             PodRunning => true,
             PodDrifted => true,
@@ -61,19 +88,33 @@ public static class StatusCalculator
             PodDrifted d => d.Pod,
         };
 
-        var (failures, backoffUntil, backoffHash) = Streak(singleton, previous, pod, executed, now);
+        // Suspending clears the crash-loop streak: resuming is a deliberate start.
+        var (failures, backoffUntil, backoffHash) = suspended ? (0, null, null) : Streak(singleton, previous, pod, executed, now);
 
         var conditions = new List<V1Condition>
         {
-            Condition(previous, Conditions.Ready, ReadyCondition(singleton, pod, claims, podsInNamespace, executed, failures), singleton, now),
-            Condition(previous, Conditions.PodScheduled, ScheduledCondition(executed is CreatePod ? null : podObject), singleton, now),
-            Condition(previous, Conditions.StorageBound, StorageCondition(claims, executed), singleton, now),
+            Condition(previous, Conditions.Ready, ReadyCondition(singleton, pod, claims, podsInNamespace, executed, failures, suspended), singleton, now),
+            Condition(previous, Conditions.PodScheduled, ScheduledCondition(executed is CreatePod ? null : podObject, suspended), singleton, now),
+            Condition(previous, Conditions.StorageBound, StorageCondition(singleton, claims, suspended), singleton, now),
         };
+
+        // While suspended there is no current pod, and the next pod is not a restart
+        // (CreatePod.IsRestart is "status.podName is set"). A suspend delete counts even when the
+        // copy this status is computed from (after a conflict) has already been resumed.
+        var clearPodName = suspended || executed is DeletePod { Reason: DeleteReason.Suspended };
+
+        // Where the pod runs (kubectl get -o wide): our observed pod, while status names one. A pod
+        // that is about to be created has no node or IP yet; a foreign pod is not ours to report.
+        var podName = clearPodName ? null : ownsPod ? name : previous.PodName;
+        var foreignTerminating = pod is PodTerminating going && !SingletonReconciler.IsOwnPod(going.Pod.Metadata, singleton);
+        var located = podName is not null && executed is not CreatePod && pod is not PodForeign && !foreignTerminating ? podObject : null;
 
         return new V1SingletonStatus
         {
             Phase = phase,
-            PodName = ownsPod ? name : previous.PodName,
+            PodName = podName,
+            NodeName = located?.Spec?.NodeName,
+            PodIP = located?.Status?.PodIP,
             ObservedGeneration = singleton.Metadata.Generation,
             RestartCount = previous.RestartCount + (restarted ? 1 : 0),
             LastRestartTime = restarted ? now : previous.LastRestartTime,
@@ -137,7 +178,8 @@ public static class StatusCalculator
     }
 
     /// <summary>Status after the API server refused a create or patch (e.g. an invalid pod template).</summary>
-    public static V1SingletonStatus Rejected(V1Singleton singleton, string message, DateTime now)
+    /// <param name="podGone">True when the refused request was a pod create: there is no pod, so no node or IP to report.</param>
+    public static V1SingletonStatus Rejected(V1Singleton singleton, string message, DateTime now, bool podGone = false)
     {
         now = WholeSeconds(now);
         var previous = singleton.Status ?? new V1SingletonStatus();
@@ -160,6 +202,8 @@ public static class StatusCalculator
         {
             Phase = Phases.Failed,
             PodName = previous.PodName,
+            NodeName = podGone ? null : previous.NodeName,
+            PodIP = podGone ? null : previous.PodIP,
             ObservedGeneration = singleton.Metadata.Generation,
             RestartCount = previous.RestartCount,
             LastRestartTime = previous.LastRestartTime,
@@ -181,6 +225,8 @@ public static class StatusCalculator
     public static bool Equivalent(V1SingletonStatus a, V1SingletonStatus b) =>
         a.Phase == b.Phase
         && a.PodName == b.PodName
+        && a.NodeName == b.NodeName
+        && a.PodIP == b.PodIP
         && a.ObservedGeneration == b.ObservedGeneration
         && a.RestartCount == b.RestartCount
         && a.LastRestartTime == b.LastRestartTime
@@ -207,10 +253,17 @@ public static class StatusCalculator
 
     private readonly record struct Cond(bool Status, string Reason, string Message);
 
-    private static Cond ReadyCondition(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1Pod> podsInNamespace, ReconcileAction executed, int failures)
+    private static Cond ReadyCondition(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, IReadOnlyList<V1Pod> podsInNamespace, ReconcileAction executed, int failures, bool suspended)
     {
         var singletonName = singleton.Metadata.Name;
-        if (executed is Wait { Reason: WaitReason.DuplicateClaimName })
+
+        // A lost node first: it tells a human what to do now, whatever else is wrong with the spec.
+        if (NodeLostCondition(pod, executed, suspended) is { } lostFirst)
+        {
+            return lostFirst;
+        }
+
+        if (SingletonReconciler.HasDuplicateClaimNames(singleton))
         {
             return new(false, "DuplicateClaimName", "Two volumeClaims entries resolve to the same claim name (claimName, or <singleton>-<metadata.name>). Give each its own claim.");
         }
@@ -231,9 +284,9 @@ public static class StatusCalculator
             return new(false, "ClaimNameConflict", message);
         }
 
-        if (NodeLostCondition(pod, executed) is { } nodeLost)
+        if (suspended && SuspendedCondition(singleton, pod, executed) is { } stopped)
         {
-            return nodeLost;
+            return stopped;
         }
 
         if (executed is Wait { Reason: WaitReason.BackOff })
@@ -261,8 +314,35 @@ public static class StatusCalculator
         };
     }
 
-    private static Cond? NodeLostCondition(PodState pod, ReconcileAction executed)
+    /// <summary>
+    /// Ready while suspended: stopping (the pod is being deleted because of the suspend) or
+    /// suspended (no pod). Null when something else explains the pod better: a foreign pod, or a
+    /// pod that is going for another reason (e.g. left to the pod garbage collector).
+    /// </summary>
+    private static Cond? SuspendedCondition(V1Singleton singleton, PodState pod, ReconcileAction executed)
     {
+        var stopping = executed switch
+        {
+            DeletePod d => d.Pod.Name(),
+            CreatePod c => c.Pod.Name(),
+            _ => pod is PodTerminating t && SingletonReconciler.IsOwnPod(t.Pod.Metadata, singleton) && executed is Wait { Reason: WaitReason.PodTerminating } or SetPvcOwnership
+                ? t.Pod.Name()
+                : null,
+        };
+        if (stopping is not null)
+        {
+            return new(false, "Suspended", $"Stopping pod {stopping} because the Singleton is suspended (spec.suspend: true).");
+        }
+
+        return pod is NoPod
+            ? new(false, "Suspended", "The Singleton is suspended (spec.suspend: true): no pod runs until it is set back to false. Claims and their data are kept.")
+            : null;
+    }
+
+    private static Cond? NodeLostCondition(PodState pod, ReconcileAction executed, bool suspended)
+    {
+        // Where the pod goes once it is force-deleted.
+        var then = suspended ? " (it is not recreated: the Singleton is suspended)" : " and recreated elsewhere";
         var node = pod switch
         {
             NoPod => null,
@@ -277,15 +357,17 @@ public static class StatusCalculator
             Wait { Reason: WaitReason.NodeLost } => new Cond(false, "NodeLost",
                 $"Node {node} is not responding, so nothing can confirm the pod stopped; no replacement is started. Delete the Node object, force-delete the pod, or enable spec.nodeLossRecovery."),
             Wait { Reason: WaitReason.NodeLostAwaitingEviction } => new Cond(false, "NodeLost",
-                $"Node {node} is not responding; waiting for Kubernetes to evict the pod, then it will be force-deleted and recreated elsewhere."),
+                $"Node {node} is not responding; waiting for Kubernetes to evict the pod, then it will be force-deleted{then}."),
             Wait { Reason: WaitReason.NodeLostNeverEvicted } => new Cond(false, "NodeLost",
                 $"Node {node} is not responding, but the pod tolerates node.kubernetes.io/unreachable indefinitely, so Kubernetes will never evict it and it will not be recovered."),
             Wait { Reason: WaitReason.NodeLostRecoveryPending } when pod.Value is PodTerminating t && !SingletonReconciler.EvictedByTaintManager(t.Pod) => new Cond(false, "NodeLost",
-                $"Node {node} is not responding and the pod was being deleted when it was lost; it will be force-deleted and recreated elsewhere once its unreachable toleration plus the node-loss recovery timeout has passed since the loss."),
+                $"Node {node} is not responding and the pod was being deleted when it was lost; it will be force-deleted{then} once its unreachable toleration plus the node-loss recovery timeout has passed since the loss."),
             Wait { Reason: WaitReason.NodeLostRecoveryPending } => new Cond(false, "NodeLost",
-                $"Node {node} is not responding and the pod has been evicted; it will be force-deleted and recreated elsewhere once its deletion deadline plus the node-loss recovery timeout has passed."),
+                $"Node {node} is not responding and the pod has been evicted; it will be force-deleted{then} once its deletion deadline plus the node-loss recovery timeout has passed."),
             ForceDeletePod f => new Cond(false, "NodeLost",
-                $"Node {f.NodeName} is not responding; the pod was force-deleted and is being recreated elsewhere."),
+                suspended
+                    ? $"Node {f.NodeName} is not responding; the pod was force-deleted and is not recreated while the Singleton is suspended."
+                    : $"Node {f.NodeName} is not responding; the pod was force-deleted and is being recreated elsewhere."),
             Wait => null,
             CreatePvc => null,
             SetPvcOwnership => null,
@@ -295,21 +377,23 @@ public static class StatusCalculator
         };
     }
 
-    private static Cond ScheduledCondition(V1Pod? pod) =>
+    private static Cond ScheduledCondition(V1Pod? pod, bool suspended) =>
         PodCondition(pod, "PodScheduled") switch
         {
             { Status: "True" } => new(true, "Scheduled", "The pod is bound to a node."),
             { } c => new(false, c.Reason ?? "Unschedulable", c.Message ?? "The pod is not scheduled."),
-            null => new(false, "PodMissing", "There is no pod to schedule yet."),
+            null => suspended
+                ? new(false, "PodMissing", "There is no pod: the Singleton is suspended.")
+                : new(false, "PodMissing", "There is no pod to schedule yet."),
         };
 
     /// <summary>
     /// One condition for all claims: True only when every claim is bound. Otherwise the reason is
     /// that of the claim in the worst state, and the message lists every claim that is not bound.
     /// </summary>
-    private static Cond StorageCondition(IReadOnlyList<ObservedClaim> claims, ReconcileAction executed)
+    private static Cond StorageCondition(V1Singleton singleton, IReadOnlyList<ObservedClaim> claims, bool suspended)
     {
-        if (executed is Wait { Reason: WaitReason.DuplicateClaimName })
+        if (SingletonReconciler.HasDuplicateClaimNames(singleton))
         {
             return new(false, "DuplicateClaimName", "No claim is created while two volumeClaims entries resolve to the same claim name.");
         }
@@ -319,7 +403,7 @@ public static class StatusCalculator
             return new(true, "NoStorage", "No storage requested.");
         }
 
-        var each = claims.Select(c => (Claim: c, State: ClaimCondition(c))).ToList();
+        var each = claims.Select(c => (Claim: c, State: ClaimCondition(c, suspended))).ToList();
         var notBound = each.Where(e => !e.State.Cond.Status).ToList();
         if (notBound.Count > 0)
         {
@@ -334,13 +418,15 @@ public static class StatusCalculator
     }
 
     /// <summary>The condition of one claim, ranked (lowest is worst).</summary>
-    private static (Cond Cond, int Rank) ClaimCondition(ObservedClaim observed) => observed.State switch
+    private static (Cond Cond, int Rank) ClaimCondition(ObservedClaim observed, bool suspended) => observed.State switch
     {
         PvcForeign f => SingletonReconciler.ForeignOwner(f.Claim) is { } owner
             ? (new(false, "ClaimOwnedElsewhere", $"The claim is owned by {owner.Kind} {owner.Name}."), 0)
             : (new(false, "ClaimNameConflict", "The claim exists and is not managed by this Singleton."), 0),
         PvcTerminating => (new(false, "ClaimTerminating", "The claim is being deleted."), 1),
-        PvcMissing => (new(false, "ClaimMissing", "The claim does not exist yet."), 2),
+        PvcMissing => suspended
+            ? (new(false, "ClaimMissing", "The claim is created when the Singleton is resumed."), 2)
+            : (new(false, "ClaimMissing", "The claim does not exist yet."), 2),
         PvcPending p => (new(false, "ClaimPending", "The claim is not bound yet." + ClaimDrift(observed.Volume, p.Claim)), 3),
         PvcBound b => ClaimDrift(observed.Volume, b.Claim) is { Length: > 0 } drift
             ? (new(true, "ClaimSpecDiffers", $"Bound to {b.Claim.Spec?.VolumeName}.{drift}"), 4)

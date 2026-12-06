@@ -247,6 +247,14 @@ try {
         Assert-True ($mounts -contains 'data=/data' -and $mounts -contains 'cache=/cache') "mounts: $($mounts -join ', ')"
         $status = (Get-Json @('get', 'sgl', 'web', '-n', $TestNs)).status
         Assert-True ($status.podName -eq 'web') "status.podName is $($status.podName)"
+        # kubectl get -o wide: the pod's node and IP.
+        Wait-Until -Description 'status.nodeName and status.podIP match the pod' -TimeoutSeconds 60 -Condition {
+            $pod = (Get-SingletonPods 'web')[0]
+            $now = (Get-Json @('get', 'sgl', 'web', '-n', $TestNs)).status
+            $now.nodeName -eq $pod.spec.nodeName -and $now.podIP -eq $pod.status.podIP -and $now.podIP
+        }
+        $wide = kc get sgl web -n $TestNs -o wide
+        Assert-True ($wide[0] -match 'NODE' -and $wide[0] -match '\bIP\b') "-o wide headings: $($wide[0])"
         foreach ($type in 'Ready', 'PodScheduled', 'StorageBound') {
             Assert-True ([bool]($status.conditions | Where-Object { $_.type -eq $type -and $_.status -eq 'True' })) "condition $type is not True"
         }
@@ -323,6 +331,42 @@ try {
         $result = Invoke-AllowFailure { kubectl --context $Context scale sgl web -n $TestNs --replicas=2 }
         Assert-True ($result.ExitCode -ne 0) "kubectl scale succeeded: $($result.Output)"
         Assert-True ((Get-SingletonPods 'web').Count -eq 1) 'pod count changed after scale attempt'
+    }
+
+    Invoke-Test 'suspend: the pod is removed, claims kept, and resume brings it back with its data' {
+        kc exec web -n $TestNs '--' sh -c 'echo kept > /data/marker' | Out-Host
+        $restarts = [int](Get-Json @('get', 'sgl', 'web', '-n', $TestNs)).status.restartCount
+        $restartEvents = { (Get-Json @('get', 'events', '-n', $TestNs, '--field-selector', 'involvedObject.kind=Singleton,involvedObject.name=web,reason=PodRestarted')).items | Measure-Object -Property count -Sum | Select-Object -ExpandProperty Sum }
+        $restartEventsBefore = [int](& $restartEvents)
+        kc patch sgl web -n $TestNs --type=merge -p '{"spec":{"suspend":true}}' | Out-Host
+        # The CRD keeps the field (an old CRD would prune it and the pod would keep running).
+        $stored = kc get sgl web -n $TestNs -o 'jsonpath={.spec.suspend}'
+        Assert-True ($stored -eq 'true') "spec.suspend was not stored: '$stored'"
+        Wait-Until -Description 'pod gone and phase Suspended' -TimeoutSeconds 120 -Condition {
+            (Get-SingletonPods 'web').Count -eq 0 -and (Get-Phase 'web') -eq 'Suspended'
+        }
+        $status = (Get-Json @('get', 'sgl', 'web', '-n', $TestNs)).status
+        Assert-True ([string]::IsNullOrEmpty($status.podName)) "status.podName is '$($status.podName)' while suspended"
+        $ready = $status.conditions | Where-Object { $_.type -eq 'Ready' }
+        Assert-True ($ready.reason -eq 'Suspended') "Ready reason is $($ready.reason)"
+        foreach ($claim in 'web-data', 'web-cache') {
+            $phase = kc get pvc $claim -n $TestNs -o 'jsonpath={.status.phase}'
+            Assert-True ($phase -eq 'Bound') "claim $claim is '$phase' while suspended"
+        }
+        Start-Sleep -Seconds 15
+        Assert-True ((Get-SingletonPods 'web').Count -eq 0) 'a pod was created while suspended'
+        $messages = kc get events -n $TestNs --field-selector 'involvedObject.kind=Singleton,involvedObject.name=web,reason=PodDeleted' -o 'jsonpath={.items[*].message}'
+        Assert-True ($messages -match 'suspended') "no PodDeleted event for the suspend: $messages"
+
+        kc patch sgl web -n $TestNs --type=merge -p '{"spec":{"suspend":false}}' | Out-Host
+        Wait-SingletonRunning 'web'
+        $marker = kc exec web -n $TestNs '--' cat /data/marker
+        Assert-True ($marker.Trim() -eq 'kept') "data lost across suspend: '$marker'"
+        $status = (Get-Json @('get', 'sgl', 'web', '-n', $TestNs)).status
+        Assert-True ([int]$status.restartCount -eq $restarts) "restartCount $restarts -> $($status.restartCount); a resume is not a restart"
+        Assert-True ($status.podName -eq 'web') "status.podName is '$($status.podName)' after resume"
+        $restartEventsAfter = [int](& $restartEvents)
+        Assert-True ($restartEventsAfter -eq $restartEventsBefore) "PodRestarted events $restartEventsBefore -> $restartEventsAfter; a resume is not a restart"
     }
 
     Invoke-Test 'admission: restartPolicy other than Always is rejected' {

@@ -222,6 +222,14 @@ public static class SingletonReconciler
             return nodeStep;
         }
 
+        // Suspended: stop our pod before anything about claims is looked at, so no claim problem
+        // can keep a suspended workload running. A graceful, UID-guarded delete, never a force.
+        var suspended = IsSuspended(singleton);
+        if (suspended && SuspendDelete(singleton, pod) is { } stop)
+        {
+            return stop;
+        }
+
         // Two entries on one claim would silently share a volume. Admission rejects this; the
         // policy is optional, so the operator refuses too (the running pod, if any, is left alone).
         if (HasDuplicateClaimNames(singleton))
@@ -230,13 +238,16 @@ public static class SingletonReconciler
         }
 
         // Storage first (rule 1): a claim must exist before the pod that mounts it.
-        if (StorageStep(singleton, pod, claims) is { } step)
+        if (StorageStep(singleton, pod, claims, suspended) is { } step)
         {
             return step;
         }
 
         return pod switch
         {
+            // Suspended: no pod is created until spec.suspend is false or removed.
+            NoPod when suspended => new Wait(WaitReason.Suspended, RequeueSteady),
+
             // Crash-loop back-off: a pod that keeps failing is not replaced in a tight loop.
             // A back-off belongs to the spec that kept failing: a changed spec is tried at once.
             // (No recorded hash: a status written before the hash existed; honour its back-off.)
@@ -416,6 +427,23 @@ public static class SingletonReconciler
 
     private const string UnreachableTaint = "node.kubernetes.io/unreachable";
 
+    /// <summary>
+    /// True when spec.suspend is true: the pod is deleted (gracefully) and none is created, while
+    /// the Singleton and its claims are kept.
+    /// </summary>
+    public static bool IsSuspended(V1Singleton singleton) => singleton.Spec?.Suspend == true;
+
+    private static ReconcileAction? SuspendDelete(V1Singleton singleton, PodState pod) => pod switch
+    {
+        // Own pods only (PodForeign is never ours). A terminating pod just finishes going.
+        PodRunning r => Step(new DeletePod(r.Pod, DeleteReason.Suspended)),
+        PodDrifted d => Step(new DeletePod(d.Pod, DeleteReason.Suspended)),
+        PodFailed f => Step(new DeletePod(f.Pod, DeleteReason.Suspended)),
+        PodTerminating => NoStep,
+        PodForeign => NoStep,
+        NoPod => NoStep,
+    };
+
     /// <summary>True when two volume claims resolve to the same claim name.</summary>
     public static bool HasDuplicateClaimNames(V1Singleton singleton)
     {
@@ -448,11 +476,11 @@ public static class SingletonReconciler
     /// target type: it converts to a union whose Value is null, not to "no action".
     /// Claims no volumeClaims entry refers to any more are only released (ReleaseStep), never mounted or adopted.
     /// </remarks>
-    private static ReconcileAction? StorageStep(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims)
+    private static ReconcileAction? StorageStep(V1Singleton singleton, PodState pod, IReadOnlyList<ObservedClaim> claims, bool suspended)
     {
         foreach (var observed in claims)
         {
-            if (ClaimStep(singleton, pod, observed) is { } step)
+            if (ClaimStep(singleton, pod, observed, suspended) is { } step)
             {
                 return step;
             }
@@ -461,18 +489,22 @@ public static class SingletonReconciler
         return NoStep;
     }
 
-    private static ReconcileAction? ClaimStep(V1Singleton singleton, PodState pod, ObservedClaim observed) => observed.State switch
+    /// <remarks>
+    /// While suspended no pod will mount the claims, so a missing claim is not created and nothing
+    /// waits on a claim; existing claims still get their ownership (retention) kept in step.
+    /// </remarks>
+    private static ReconcileAction? ClaimStep(V1Singleton singleton, PodState pod, ObservedClaim observed, bool suspended) => observed.State switch
     {
         // A switch expression (not statement) keeps the compiler's exhaustiveness check.
-        PvcMissing => Step(new CreatePvc(PvcBuilder.Build(singleton, observed.Volume))),
+        PvcMissing => suspended ? NoStep : Step(new CreatePvc(PvcBuilder.Build(singleton, observed.Volume))),
         PvcPending p => OwnershipStep(singleton, p.Claim),
         PvcBound b => OwnershipStep(singleton, b.Claim),
         // A terminating claim still mounted by the pod only finishes once that pod is gone (the
         // claim-protection finalizer), so Recreate must proceed; only creation waits.
-        PvcTerminating => pod.Value is NoPod ? Step(new Wait(WaitReason.PvcTerminating, RequeueTerminating)) : NoStep,
+        PvcTerminating => !suspended && pod.Value is NoPod ? Step(new Wait(WaitReason.PvcTerminating, RequeueTerminating)) : NoStep,
         // Never mount a claim we do not manage. A failed or terminating pod is still cleaned up,
         // but a working pod is never deleted for a spec change while no replacement can start.
-        PvcForeign => NeedsNewPodSoon(pod) ? Step(new Wait(WaitReason.NameConflict, RequeueBlocked)) : NoStep,
+        PvcForeign => !suspended && NeedsNewPodSoon(pod) ? Step(new Wait(WaitReason.NameConflict, RequeueBlocked)) : NoStep,
     };
 
     /// <summary>

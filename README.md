@@ -11,7 +11,7 @@ A Kubernetes operator that adds a `Singleton` workload kind. You declare that yo
 
 ## Getting started
 
-1. **[Install the operator with Helm](docs/install.md):** prerequisites, the chart, common values and uninstalling.
+1. **[Install the operator with Helm](docs/install.md):** prerequisites, the chart, common values, [upgrading](docs/install.md#upgrading) and uninstalling.
 2. **[Declare a Singleton](docs/declaring-a-singleton.md):** how to write one in YAML, add storage, change it, and move over from a StatefulSet.
 
 ## Why a different operator?
@@ -93,6 +93,13 @@ NAMESPACE   NAME         PHASE     POD          RESTARTS   AGE
 apps        my-service   Running   my-service   2          3d
 ```
 
+Add `-o wide` for the node the pod runs on and its IP (`status.nodeName`, `status.podIP`):
+
+```text
+NAMESPACE   NAME         PHASE     POD          RESTARTS   NODE     IP          AGE
+apps        my-service   Running   my-service   2          node-1   10.42.1.7   3d
+```
+
 `status.phase` is one of:
 
 | Phase | Meaning |
@@ -102,12 +109,13 @@ apps        my-service   Running   my-service   2          3d
 | `Restarting` | The pod is being replaced: it failed, was deleted, or the spec changed. |
 | `Terminating` | The old pod is still shutting down, or the Singleton is being deleted. |
 | `Failed` | Blocked until someone acts, for example a name clash with a pod or claim the operator does not own. |
+| `Suspended` | `spec.suspend` is `true` and the pod is gone. See [Stopping and starting](docs/declaring-a-singleton.md#stopping-and-starting). |
 
 Three conditions give the detail. Each has a `reason` and a human-readable `message`:
 
 | Condition | True when | Common `False` reasons |
 |---|---|---|
-| `Ready` | The pod is ready. | `PodMissing`, `PodNotReady`, `PodTerminating`, `PodTerminated`, `SpecChanged`, `BackOff`, `PodNameConflict`, `ClaimNameConflict`, `ClaimOwnedElsewhere`, `ClaimInUse`, `DuplicateClaimName`, `NodeLost`, `Rejected` (the API server refused the pod, e.g. an invalid template) |
+| `Ready` | The pod is ready. | `PodMissing`, `PodNotReady`, `PodTerminating`, `PodTerminated`, `SpecChanged`, `BackOff`, `PodNameConflict`, `ClaimNameConflict`, `ClaimOwnedElsewhere`, `ClaimInUse`, `DuplicateClaimName`, `NodeLost`, `Suspended`, `Rejected` (the API server refused the pod, e.g. an invalid template) |
 | `PodScheduled` | The pod is bound to a node. | `PodMissing`, or the scheduler's own reason, e.g. `Unschedulable` |
 | `StorageBound` | Every claim is bound (or there are none: `NoStorage`). | `ClaimMissing`, `ClaimPending`, `ClaimTerminating`, `ClaimNameConflict`, `ClaimOwnedElsewhere` |
 
@@ -121,7 +129,7 @@ kubectl describe sgl my-service
 
 ### Events
 
-The operator records events on the Singleton: `PodCreated`, `PodRestarted`, `PodDeleted`, `ClaimCreated`, `ClaimOwned`, `ClaimReleased`, `BackOff`, `Rejected`, `ReconcileFailed`, `NodeLost` (a pod force-deleted by node-loss recovery), and `StorageFieldRemoved` (a warning that the Singleton still uses the removed `spec.storage`; see [Migrating from `spec.storage`](docs/declaring-a-singleton.md#migrating-from-specstorage)).
+The operator records events on the Singleton: `PodCreated`, `PodRestarted`, `PodDeleted` (including a pod stopped because the Singleton is suspended), `ClaimCreated`, `ClaimOwned`, `ClaimReleased`, `BackOff`, `Rejected`, `ReconcileFailed`, `NodeLost` (a pod force-deleted by node-loss recovery), and `StorageFieldRemoved` (a warning that the Singleton still uses the removed `spec.storage`; see [Migrating from `spec.storage`](docs/declaring-a-singleton.md#migrating-from-specstorage)).
 
 ### Metrics
 
