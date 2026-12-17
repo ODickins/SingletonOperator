@@ -1,6 +1,12 @@
 # Publishes the operator image and the Helm chart to GHCR when a v* tag is pushed.
-# Image: ghcr.io/<owner>/singleton-operator:<version> (SBOM + provenance, cosign keyless signature)
-# Chart: oci://ghcr.io/<owner>/charts/singleton-operator:<version>
+# Image: ghcr.io/<owner>/singleton-operator:<version>, a multi-arch index (linux/amd64, linux/arm64)
+#        with SBOM + provenance per platform and a cosign keyless signature on the index digest.
+# Chart: oci://ghcr.io/<owner>/charts/singleton-operator:<version>, pinned (Chart.yaml annotations
+#        odickins.github.io/image-repository and image-digest) to that signed index digest, so
+#        default installs pull exactly the image that was signed.
+#
+# Actions are pinned by commit SHA (the tag in the trailing comment); Dependabot keeps them current
+# (.github/dependabot.yml).
 name: release
 
 on:
@@ -9,20 +15,82 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write # cosign keyless signing
-  attestations: write
 
 jobs:
   ci:
     # Build, unit tests, CRD drift check, chart lint and e2e must pass before anything is published.
     uses: ./.github/workflows/ci.yml
 
-  release:
+  image:
+    # One build per architecture on a native runner: Native AOT links with the target's toolchain,
+    # so building arm64 on an amd64 runner would mean QEMU emulation of the whole compile (slow and
+    # fragile). Each leg pushes its platform image by digest only (no tag); the merge job below
+    # joins them into one tagged index.
     needs: ci
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Image name
+        id: v
+        shell: pwsh
+        run: |
+          $owner = '${{ github.repository_owner }}'.ToLowerInvariant()
+          "image=ghcr.io/$owner/singleton-operator" >> $env:GITHUB_OUTPUT
+          "artifact=digest-$('${{ matrix.platform }}' -replace '/', '-')" >> $env:GITHUB_OUTPUT
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.platform }} by digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.v.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+
+      - name: Record digest
+        shell: pwsh
+        run: |
+          $digest = '${{ steps.build.outputs.digest }}'
+          if ($digest -cnotmatch '^sha256:[a-f0-9]{64}$') { throw "Unexpected digest from the build: '$digest'." }
+          New-Item -ItemType Directory -Force digests | Out-Null
+          New-Item -ItemType File "digests/$($digest -replace '^sha256:', '')" | Out-Null
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.v.outputs.artifact }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # cosign keyless signing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Version from tag
         id: v
@@ -34,39 +102,77 @@ jobs:
           "image=ghcr.io/$owner/singleton-operator" >> $env:GITHUB_OUTPUT
           "charts=oci://ghcr.io/$owner/charts" >> $env:GITHUB_OUTPUT
 
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.v.outputs.image }}:${{ steps.v.outputs.version }}
-          provenance: mode=max
-          sbom: true
+      - name: Create the multi-arch index
+        id: index
+        shell: pwsh
+        run: |
+          $image = '${{ steps.v.outputs.image }}'
+          $sources = @(Get-ChildItem digests -File | ForEach-Object { "$image@sha256:$($_.Name)" })
+          if ($sources.Count -ne 2) { throw "Expected 2 platform digests (amd64, arm64), found $($sources.Count): $($sources -join ', ')" }
+          # Each source is a per-platform index holding the image and its SBOM/provenance
+          # attestation manifests; imagetools create keeps those in the merged index.
+          docker buildx imagetools create -t "${image}:${{ steps.v.outputs.version }}" @sources
+          if ($LASTEXITCODE -ne 0) { throw 'docker buildx imagetools create failed.' }
+          $inspect = docker buildx imagetools inspect "${image}:${{ steps.v.outputs.version }}" --format '{{json .Manifest}}' | ConvertFrom-Json
+          $digest = $inspect.digest
+          if ($digest -cnotmatch '^sha256:[a-f0-9]{64}$') { throw "Unexpected index digest: '$digest'." }
+          $platforms = @($inspect.manifests | Where-Object { $_.platform.os -eq 'linux' } | ForEach-Object { "$($_.platform.os)/$($_.platform.architecture)" } | Sort-Object -Unique)
+          if (($platforms -join ',') -ne 'linux/amd64,linux/arm64') { throw "Index platforms are '$($platforms -join ',')', expected linux/amd64,linux/arm64." }
+          "digest=$digest" >> $env:GITHUB_OUTPUT
 
-      - uses: sigstore/cosign-installer@v3
-      - name: Sign image
-        run: cosign sign --yes "${{ steps.v.outputs.image }}@${{ steps.build.outputs.digest }}"
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      - name: Sign the index
+        # Signs the index digest, the reference the chart pins and admission verifiers resolve.
+        run: cosign sign --yes "${{ steps.v.outputs.image }}@${{ steps.index.outputs.digest }}"
 
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
       - name: Package and push chart
         shell: pwsh
         run: |
           $chart = 'charts/singleton-operator'
-          (Get-Content "$chart/Chart.yaml") `
-            -replace '^version: .*', "version: ${{ steps.v.outputs.version }}" `
-            -replace '^appVersion: .*', 'appVersion: "${{ steps.v.outputs.version }}"' |
-            Set-Content "$chart/Chart.yaml"
-          (Get-Content "$chart/values.yaml") `
-            -replace '^  repository: ""', '  repository: ${{ steps.v.outputs.image }}' |
-            Set-Content "$chart/values.yaml"
+          $version = '${{ steps.v.outputs.version }}'
+          $image = '${{ steps.v.outputs.image }}'
+          $digest = '${{ steps.index.outputs.digest }}'
+          # Stamp the version, the default image.repository and the pin to the signed index digest.
+          # The pin goes into Chart.yaml annotations, not values, so it always belongs to the chart
+          # version being installed: values from an older release (helm upgrade --reuse-values, or a
+          # values file copied from helm show values) cannot carry an older digest into this chart.
+          # An explicit image.tag or another repository still wins (templates/_helpers.tpl).
+          ./build/set-chart-release.ps1 -Chart $chart -Version $version -Image $image -Digest $digest
+          # Render the stamped chart: fail rather than publish one that does not pin as intended.
+          function Get-RenderedImage([string[]] $extra, [string] $source = $chart) {
+            $rendered = helm template singleton-operator $source --namespace singleton-system --show-only templates/deployment.yaml @extra
+            if ($LASTEXITCODE -ne 0) { throw 'helm template of the release chart failed.' }
+            $line = @($rendered | Where-Object { $_ -match '^\s+image: ' })
+            if ($line.Count -ne 1) { throw "Expected one image line in the release chart's Deployment, found $($line.Count)." }
+            $line[0].Trim()
+          }
+          $checks = @(
+            @{ Args = @(); Expected = "image: `"$image@$digest`"" }
+            @{ Args = @('--set', 'image.tag=other'); Expected = "image: `"${image}:other`"" }
+            @{ Args = @('--set', 'image.repository=registry.example.com/singleton-operator'); Expected = "image: `"registry.example.com/singleton-operator:$version`"" }
+          )
+          foreach ($check in $checks) {
+            $actual = Get-RenderedImage $check.Args
+            if ($actual -ne $check.Expected) { throw "The release chart renders '$actual' with '$($check.Args -join ' ')', expected '$($check.Expected)'." }
+          }
           helm package $chart --destination dist
+          if ($LASTEXITCODE -ne 0) { throw 'helm package failed.' }
+          # The archive that is pushed must carry the pin too (annotations included in the package).
+          $packaged = Get-RenderedImage @() "dist/singleton-operator-$version.tgz"
+          if ($packaged -ne "image: `"$image@$digest`"") { throw "The packaged chart renders '$packaged', expected the pinned image." }
           helm registry login ghcr.io -u '${{ github.actor }}' -p '${{ secrets.GITHUB_TOKEN }}'
-          helm push "dist/singleton-operator-${{ steps.v.outputs.version }}.tgz" '${{ steps.v.outputs.charts }}'
+          helm push "dist/singleton-operator-$version.tgz" '${{ steps.v.outputs.charts }}'

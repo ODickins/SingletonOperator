@@ -224,11 +224,12 @@ public sealed class BackoffTests
     }
 
     [Fact]
-    public void A_back_off_recorded_without_a_hash_is_honoured()
+    public void A_back_off_recorded_without_a_hash_belongs_to_no_spec()
     {
+        // The operator always records the hash with the back-off; one without it holds nothing back.
         var s = Singleton(x => x.Status = new() { PodName = Name, ConsecutiveFailures = 3, BackoffUntil = Now.AddSeconds(20) });
 
-        Decide(s, new NoPod(), NoStorage).Value.Should().BeOfType<Wait>()
-            .Which.Reason.Should().Be(WaitReason.BackOff);
+        SingletonReconciler.BackOffRemaining(s, Now).Should().BeNull();
+        Decide(s, new NoPod(), NoStorage).Value.Should().BeOfType<CreatePod>();
     }
 }

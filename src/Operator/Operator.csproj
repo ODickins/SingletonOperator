@@ -31,6 +31,9 @@
     <PackageReference Include="Microsoft.Extensions.Hosting" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="SingletonOperator.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\Operator.Core\Operator.Core.csproj" />
   </ItemGroup>
   <ItemGroup>

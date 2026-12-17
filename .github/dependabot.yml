@@ -1,0 +1,43 @@
+# Keeps the pinned dependencies current: GitHub Actions (pinned by commit SHA, tag in a comment),
+# the Dockerfile's base images (pinned by digest, tag alongside) and the NuGet packages
+# (Directory.Packages.props). Each update arrives as a pull request, so nothing upstream reaches
+# a release without review and a green CI run.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      dotnet-images:
+        patterns: ["dotnet/*", "mcr.microsoft.com/dotnet/*"]
+    ignore:
+      # A new .NET major (11.0 -> 12.0) also needs the SDK in global.json and the target framework
+      # changed; do that by hand rather than through a base-image bump.
+      - dependency-name: "dotnet/*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "mcr.microsoft.com/dotnet/*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      kubeops:
+        patterns: ["KubeOps.*", "KubernetesClient"]
+      microsoft-extensions:
+        patterns: ["Microsoft.Extensions.*"]
+    ignore:
+      # FluentAssertions 8+ requires a commercial licence; stay on the Apache-2.0 7.x line.
+      - dependency-name: FluentAssertions
+        update-types: ["version-update:semver-major"]

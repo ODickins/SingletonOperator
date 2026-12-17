@@ -40,13 +40,25 @@ public sealed class NodeLossTests
         return pod;
     }
 
-    private static V1Node Node(string readyStatus, DateTime since) => new()
+    private static V1Node Node(string readyStatus, DateTime since, params V1Taint[] taints) => new()
     {
         Metadata = new V1ObjectMeta { Name = NodeName },
+        Spec = new V1NodeSpec { Taints = taints },
         Status = new V1NodeStatus { Conditions = [new V1NodeCondition { Type = "Ready", Status = readyStatus, LastTransitionTime = since }] },
     };
 
-    private static NodeLost LostFor(TimeSpan duration) => new(NodeName, Now - duration);
+    private static V1Taint Taint(string key, string effect, DateTime? added) => new() { Key = key, Effect = effect, TimeAdded = added };
+
+    /// <summary>Lost for <paramref name="duration"/>, and tainted for eviction from the moment of the loss.</summary>
+    private static NodeLost LostFor(TimeSpan duration) => new(NodeName, Now - duration, Now - duration);
+
+    /// <summary>Lost for <paramref name="duration"/>, but without the eviction taint: not tainted yet, or evictions are paused.</summary>
+    private static NodeLost LostNotEvicting(TimeSpan duration) => new(NodeName, Now - duration, null);
+
+    /// <summary>The recovery-pending wait: look again after <paramref name="requeue"/>, force delete at <paramref name="until"/>.</summary>
+    private static Wait Pending(TimeSpan requeue, DateTime until) => new(WaitReason.NodeLostRecoveryPending, requeue, until);
+
+    private static string At(TimeSpan fromNow) => (Now + fromNow).ToString("u", System.Globalization.CultureInfo.InvariantCulture);
 
     private static ReconcileAction Decide(V1Singleton s, PodState pod, NodeState node, NodeLossRecoveryPolicy defaults) =>
         SingletonReconciler.Decide(s, pod, NoStorage, node, defaults, Now);
@@ -55,7 +67,30 @@ public sealed class NodeLossTests
     public void Unknown_ready_condition_means_lost_since_the_transition()
     {
         SingletonReconciler.ObserveNode(NodeName, Node("Unknown", Now.AddMinutes(-2))).Value
-            .Should().Be(new NodeLost(NodeName, Now.AddMinutes(-2)));
+            .Should().Be(new NodeLost(NodeName, Now.AddMinutes(-2), null));
+    }
+
+    [Fact]
+    public void The_unreachable_no_execute_taint_marks_the_node_as_being_evicted_from()
+    {
+        var since = Now.AddMinutes(-2);
+
+        SingletonReconciler.ObserveNode(NodeName, Node("Unknown", since, Taint("node.kubernetes.io/unreachable", "NoExecute", Now.AddMinutes(-1)))).Value
+            .Should().Be(new NodeLost(NodeName, since, Now.AddMinutes(-1)));
+        SingletonReconciler.ObserveNode(NodeName, Node("Unknown", since, Taint("node.kubernetes.io/unreachable", "NoExecute", null))).Value
+            .Should().Be(new NodeLost(NodeName, since, since), "a taint without timeAdded counts from the loss");
+    }
+
+    [Theory]
+    [InlineData("node.kubernetes.io/unreachable", "NoSchedule")]
+    [InlineData("node.kubernetes.io/not-ready", "NoExecute")]
+    [InlineData("node.kubernetes.io/out-of-service", "NoExecute")]
+    public void Other_taints_do_not_mean_kubernetes_is_evicting_for_the_loss(string key, string effect)
+    {
+        var since = Now.AddMinutes(-2);
+
+        SingletonReconciler.ObserveNode(NodeName, Node("Unknown", since, Taint(key, effect, since))).Value
+            .Should().Be(new NodeLost(NodeName, since, null));
     }
 
     [Theory]
@@ -66,7 +101,7 @@ public sealed class NodeLossTests
 
     [Fact]
     public void A_deleted_node_is_lost_without_a_time() =>
-        SingletonReconciler.ObserveNode(NodeName, null).Value.Should().Be(new NodeLost(NodeName, null));
+        SingletonReconciler.ObserveNode(NodeName, null).Value.Should().Be(new NodeLost(NodeName, null, null));
 
     [Fact]
     public void An_unscheduled_pod_has_no_node_to_check() =>
@@ -118,14 +153,37 @@ public sealed class NodeLossTests
         var s = Singleton();
 
         Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromSeconds(10))), LostFor(TimeSpan.FromDays(1)), On).Value
-            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, SingletonReconciler.RequeueBlocked));
+            .Should().Be(Pending(SingletonReconciler.RequeueBlocked, Now + TimeSpan.FromSeconds(50)));
 
         var pod = new PodTerminating(Evicted(s, TimeSpan.FromSeconds(50)));
         var action = Decide(s, pod, LostFor(TimeSpan.FromDays(1)), On);
 
-        action.Value.Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(10)));
+        action.Value.Should().Be(Pending(TimeSpan.FromSeconds(10), Now + TimeSpan.FromSeconds(10)));
         Compute(s, pod, NoStorage, action, Now).Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
-            && c.Message == $"Node {NodeName} is not responding and the pod has been evicted; it will be force-deleted and recreated elsewhere once its deletion deadline plus the node-loss recovery timeout has passed.");
+            && c.Message == $"Node {NodeName} is not responding and the pod has been evicted; it will be force-deleted and recreated elsewhere at {At(TimeSpan.FromSeconds(10))}, once the node-loss recovery timeout has passed after its deletion deadline, its eviction, and the loss, Kubernetes tainting the node, or the pod's creation, whichever came last.");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_recovery_pending_message_is_the_same_on_every_reconcile_before_the_deadline(bool evicted)
+    {
+        // The message is built from observed timestamps only, never from now: a now-derived value
+        // in it would rewrite the status on every pass while the pod waits.
+        var s = Singleton();
+        var raw = evicted ? Evicted(s, TimeSpan.FromSeconds(10)) : Deleted(s, TimeSpan.FromMinutes(10));
+        raw.Spec.Tolerations = [Unreachable(300)];
+        var pod = new PodTerminating(raw);
+        var lost = LostFor(TimeSpan.FromMinutes(5));
+
+        string Message(DateTime now)
+        {
+            var action = SingletonReconciler.Decide(s, pod, NoStorage, lost, On, now);
+            action.Value.Should().BeOfType<Wait>().Which.Reason.Should().Be(WaitReason.NodeLostRecoveryPending);
+            return Compute(s, pod, NoStorage, action, now).Conditions.Single(c => c.Type == Conditions.Ready).Message;
+        }
+
+        Message(Now + TimeSpan.FromSeconds(30)).Should().Be(Message(Now));
     }
 
     [Fact]
@@ -134,9 +192,9 @@ public sealed class NodeLossTests
         var s = Singleton();
 
         Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromSeconds(-20))), LostFor(TimeSpan.FromDays(1)), On).Value
-            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, SingletonReconciler.RequeueBlocked));
+            .Should().Be(Pending(SingletonReconciler.RequeueBlocked, Now + TimeSpan.FromSeconds(80)));
         Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromSeconds(-20))), LostFor(TimeSpan.FromDays(1)), new NodeLossRecoveryPolicy(true, TimeSpan.Zero)).Value
-            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(20)));
+            .Should().Be(Pending(TimeSpan.FromSeconds(20), Now + TimeSpan.FromSeconds(20)));
     }
 
     [Fact]
@@ -162,7 +220,7 @@ public sealed class NodeLossTests
         var s = Singleton();
 
         Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromMinutes(5), createdAgo: TimeSpan.FromSeconds(45))), LostFor(TimeSpan.FromHours(1)), On).Value
-            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(15)));
+            .Should().Be(Pending(TimeSpan.FromSeconds(15), Now + TimeSpan.FromSeconds(15)));
         Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromMinutes(5), createdAgo: TimeSpan.FromSeconds(60))), LostFor(TimeSpan.FromHours(1)), On).Value
             .Should().BeOfType<ForceDeletePod>();
     }
@@ -178,21 +236,261 @@ public sealed class NodeLossTests
 
         var pod = new PodTerminating(raw);
         var action = Decide(s, pod, LostFor(TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(50)), On);
-        action.Value.Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(10)));
+        action.Value.Should().Be(Pending(TimeSpan.FromSeconds(10), Now + TimeSpan.FromSeconds(10)));
         Compute(s, pod, NoStorage, action, Now).Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
-            && c.Message == $"Node {NodeName} is not responding and the pod was being deleted when it was lost; it will be force-deleted and recreated elsewhere once its unreachable toleration plus the node-loss recovery timeout has passed since the loss.");
+            && c.Message == $"Node {NodeName} is not responding and the pod is being deleted without a taint-manager eviction; it will be force-deleted and recreated elsewhere at {At(TimeSpan.FromSeconds(10))}, once the node-loss recovery timeout has passed after both its deletion deadline and its unreachable toleration, counted from the loss, Kubernetes tainting the node, or the pod's creation, whichever came last.");
         Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromMinutes(6)), On).Value
             .Should().BeOfType<ForceDeletePod>();
     }
 
     [Fact]
-    public void The_same_pod_evicted_by_kubernetes_is_force_deleted_after_its_deletion_deadline()
+    public void A_pod_deleted_before_the_loss_is_never_force_deleted_while_evictions_are_paused()
     {
+        // A control-plane partition: every node Unknown, the node lifecycle controller in full
+        // disruption, no eviction taint. A pod that was mid-Recreate when it began may still be
+        // running on its node, however long the loss lasts.
+        var s = Singleton();
+        var raw = Deleted(s, TimeSpan.FromMinutes(10));
+        raw.Spec.Tolerations = [Unreachable(300)];
+        var pod = new PodTerminating(raw);
+
+        var action = Decide(s, pod, LostNotEvicting(TimeSpan.FromDays(1)), On);
+
+        action.Value.Should().Be(new Wait(WaitReason.NodeLostNotEvicting, SingletonReconciler.RequeueBlocked));
+        Compute(s, pod, NoStorage, action, Now).Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
+            && c.Message == $"Node {NodeName} is not responding, but Kubernetes is not evicting pods from it (it has no node.kubernetes.io/unreachable NoExecute taint: not set yet, or evictions are paused during a large outage); the pod will not be force-deleted until Kubernetes taints the node.");
+    }
+
+    [Fact]
+    public void An_evicted_pod_is_not_force_deleted_once_kubernetes_has_withdrawn_the_eviction_taint()
+    {
+        // Evicted, then the outage grew into a total one and the node lifecycle controller removed
+        // its taints: Kubernetes has stopped acting on the loss, and so does the operator.
+        var s = Singleton();
+        var pod = new PodTerminating(Evicted(s, TimeSpan.FromHours(1)));
+
+        Decide(s, pod, LostNotEvicting(TimeSpan.FromDays(1)), On).Value
+            .Should().Be(new Wait(WaitReason.NodeLostNotEvicting, SingletonReconciler.RequeueBlocked));
+    }
+
+    [Fact]
+    public void A_pod_deleted_before_the_loss_counts_its_toleration_from_the_eviction_taint_when_it_came_later()
+    {
+        // Lost an hour ago, but tainted only 350 seconds ago (evictions were paused until then):
+        // the taint manager would evict 300 seconds after the taint, so the deadline is the taint
+        // plus 300 plus the 60-second timeout, not the loss plus those.
+        var s = Singleton();
+        var raw = Deleted(s, TimeSpan.FromHours(2));
+        raw.Spec.Tolerations = [Unreachable(300)];
+        var lost = new NodeLost(NodeName, Now - TimeSpan.FromHours(1), Now - TimeSpan.FromSeconds(350));
+
+        Decide(s, new PodTerminating(raw), lost, On).Value
+            .Should().Be(Pending(TimeSpan.FromSeconds(10), Now + TimeSpan.FromSeconds(10)));
+        Decide(s, new PodTerminating(raw), lost with { EvictingSince = Now - TimeSpan.FromMinutes(6) }, On).Value
+            .Should().BeOfType<ForceDeletePod>();
+    }
+
+    [Fact]
+    public void A_never_evicted_pod_on_an_untainted_node_reports_never_evicted()
+    {
+        // The permanent reason wins over the temporary one.
+        var s = Singleton();
+        var raw = Deleted(s, TimeSpan.FromDays(1));
+        raw.Spec.Tolerations = [Unreachable(null)];
+
+        Decide(s, new PodTerminating(raw), LostNotEvicting(TimeSpan.FromDays(1)), On).Value
+            .Should().Be(new Wait(WaitReason.NodeLostNeverEvicted, SingletonReconciler.RequeueBlocked));
+    }
+
+    [Fact]
+    public void An_ordinary_eviction_is_force_deleted_after_its_deletion_deadline()
+    {
+        // Normal eviction: tainted at the loss, evicted 300 seconds later (deletionTimestamp adds
+        // the 30-second grace period). The loss floor changes nothing here: the deletion deadline
+        // is later.
+        var s = Singleton();
+        var raw = Evicted(s, TimeSpan.FromSeconds(50));
+        raw.Spec.Tolerations = [Unreachable(300)];
+
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromSeconds(380)), On).Value
+            .Should().Be(Pending(TimeSpan.FromSeconds(10), Now + TimeSpan.FromSeconds(10)));
+        raw.Metadata.DeletionTimestamp = Now - TimeSpan.FromSeconds(60);
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromSeconds(390)), On).Value
+            .Should().BeOfType<ForceDeletePod>();
+    }
+
+    [Fact]
+    public void A_pod_evicted_before_the_current_taint_waits_the_timeout_from_that_taint()
+    {
+        // Evicted an hour ago; then evictions paused (taint removed) and the node was tainted again
+        // 30 seconds ago. Its old deletion deadline passed long ago, but it waits the timeout after
+        // the current taint. Not its toleration as well: Kubernetes has already evicted it.
+        var s = Singleton();
+        var raw = Evicted(s, TimeSpan.FromHours(1));
+        raw.Spec.Tolerations = [Unreachable(300)];
+        var lost = new NodeLost(NodeName, Now - TimeSpan.FromHours(2), Now - TimeSpan.FromSeconds(30));
+
+        Decide(s, new PodTerminating(raw), lost, On).Value
+            .Should().Be(Pending(TimeSpan.FromSeconds(30), Now + TimeSpan.FromSeconds(30)));
+        Decide(s, new PodTerminating(raw), lost with { EvictingSince = Now - TimeSpan.FromSeconds(50) }, On).Value
+            .Should().Be(Pending(TimeSpan.FromSeconds(10), Now + TimeSpan.FromSeconds(10)));
+        Decide(s, new PodTerminating(raw), lost with { EvictingSince = Now - TimeSpan.FromSeconds(60) }, On).Value
+            .Should().BeOfType<ForceDeletePod>();
+    }
+
+    [Fact]
+    public void A_pod_evicted_before_the_node_went_silent_waits_the_timeout_from_the_loss()
+    {
+        // Evicted ten minutes ago (e.g. under the not-ready taint, while its kubelet still
+        // reported), and the node went silent only 30 seconds ago: the old deadline says nothing
+        // about this loss, so the timeout runs from the loss. Its unreachable toleration is not
+        // waited out on top: Kubernetes has already evicted the pod.
         var s = Singleton();
         var raw = Evicted(s, TimeSpan.FromMinutes(10));
         raw.Spec.Tolerations = [Unreachable(300)];
 
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromSeconds(30)), On).Value
+            .Should().Be(Pending(TimeSpan.FromSeconds(30), Now + TimeSpan.FromSeconds(30)));
         Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromMinutes(1)), On).Value
+            .Should().BeOfType<ForceDeletePod>();
+    }
+
+    [Fact]
+    public void A_pod_deleted_first_and_evicted_later_waits_the_timeout_after_its_eviction()
+    {
+        // Deleted by the garbage collector (foreground deletion, or a Singleton deleted and
+        // recreated) ten minutes ago, then marked by the taint manager when its toleration ran out
+        // 20 seconds ago. It counts as evicted, but the timeout runs from the eviction, not from
+        // the earlier delete.
+        var s = Singleton();
+        var raw = Evicted(s, TimeSpan.FromMinutes(10));
+        raw.Spec.Tolerations = [Unreachable(300)];
+        raw.Status.Conditions.Single(c => c.Type == "DisruptionTarget").LastTransitionTime = Now - TimeSpan.FromSeconds(20);
+
+        // Lost long enough that the loss floor has passed: only the eviction holds it back.
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromHours(1)), On).Value
+            .Should().Be(Pending(SingletonReconciler.RequeueBlocked, Now + TimeSpan.FromSeconds(40)));
+        raw.Status.Conditions.Single(c => c.Type == "DisruptionTarget").LastTransitionTime = Now - TimeSpan.FromSeconds(50);
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromHours(1)), On).Value
+            .Should().Be(Pending(TimeSpan.FromSeconds(10), Now + TimeSpan.FromSeconds(10)));
+        raw.Status.Conditions.Single(c => c.Type == "DisruptionTarget").LastTransitionTime = Now - TimeSpan.FromSeconds(60);
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromHours(1)), On).Value
+            .Should().BeOfType<ForceDeletePod>();
+    }
+
+    [Theory]
+    [InlineData(long.MaxValue)]
+    [InlineData(1_000_000_000_000)]
+    [InlineData(300_000_000_000)]
+    [InlineData(SingletonReconciler.UnlimitedTolerationSeconds)]
+    public void A_huge_unreachable_toleration_on_a_pod_deleted_before_the_loss_counts_as_unlimited(long seconds)
+    {
+        // Kubernetes sets no upper bound on tolerationSeconds, and "effectively forever" is a real
+        // way to write one. Written as a number of 100 years or more it means what an unlimited
+        // toleration means: Kubernetes will not evict the pod, so it is not recovered, and the
+        // status says so (with the manual ways out) instead of promising a force delete. It must
+        // not throw either: long.MaxValue overflows TimeSpan, 3e11 seconds the DateTime sum, and a
+        // throw in Decide is a ReconcileFailed loop.
+        var s = Singleton();
+        var raw = Deleted(s, TimeSpan.FromDays(1), createdAgo: TimeSpan.FromDays(2));
+        raw.Spec.Tolerations = [Unreachable(300, key: "node.kubernetes.io/not-ready"), Unreachable(seconds)];
+
+        var decide = () => Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromDays(365)), On);
+
+        decide.Should().NotThrow().Which.Value
+            .Should().Be(new Wait(WaitReason.NodeLostNeverEvicted, SingletonReconciler.RequeueBlocked));
+        SingletonReconciler.NeverEvictedWhenUnreachable(raw).Should().BeTrue();
+        SingletonReconciler.UnreachableToleration(raw).Should().Be(seconds >= (long)TimeSpan.MaxValue.TotalSeconds ? TimeSpan.MaxValue : TimeSpan.FromSeconds(seconds));
+    }
+
+    [Fact]
+    public void A_toleration_just_under_the_unlimited_horizon_gives_a_far_deadline()
+    {
+        // Still a time limit: the deadline is the loss plus the toleration plus the timeout, a
+        // century out, and the status gives that time.
+        var s = Singleton();
+        var raw = Deleted(s, TimeSpan.FromDays(1), createdAgo: TimeSpan.FromDays(2));
+        raw.Spec.Tolerations = [Unreachable(SingletonReconciler.UnlimitedTolerationSeconds - 1)];
+        var pod = new PodTerminating(raw);
+
+        var action = Decide(s, pod, LostFor(TimeSpan.FromDays(1)), On);
+
+        var until = Now - TimeSpan.FromDays(1) + TimeSpan.FromSeconds(SingletonReconciler.UnlimitedTolerationSeconds - 1) + TimeSpan.FromSeconds(60);
+        action.Value.Should().Be(Pending(SingletonReconciler.RequeueBlocked, until));
+        Compute(s, pod, NoStorage, action, Now).Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
+            && c.Message!.Contains($"at {until.ToString("u", System.Globalization.CultureInfo.InvariantCulture)},"));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(86_400L)]
+    [InlineData(1_000_000_000_000L)]
+    [InlineData(long.MaxValue)]
+    public void An_evicted_pod_does_not_wait_out_its_unreachable_toleration(long? seconds)
+    {
+        // Kubernetes has evicted the pod (here under the not-ready taint, before the node went
+        // silent), so there is no toleration left to wait out: an unlimited toleration and a huge
+        // or long finite one give the same decision, the deletion deadline and the loss, each plus
+        // the timeout. Before, a huge number held the pod forever while null recovered it.
+        var s = Singleton();
+        var raw = Evicted(s, TimeSpan.FromSeconds(10), createdAgo: TimeSpan.FromDays(2));
+        raw.Spec.Tolerations = [Unreachable(300, key: "node.kubernetes.io/not-ready"), Unreachable(seconds)];
+        var lost = LostFor(TimeSpan.FromSeconds(30));
+
+        Decide(s, new PodTerminating(raw), lost, On).Value
+            .Should().Be(Pending(SingletonReconciler.RequeueBlocked, Now + TimeSpan.FromSeconds(50)));
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromDays(365)), On).Value
+            .Should().Be(Pending(SingletonReconciler.RequeueBlocked, Now + TimeSpan.FromSeconds(50)));
+        raw.Metadata.DeletionTimestamp = Now - TimeSpan.FromDays(1);
+        Decide(s, new PodTerminating(raw), lost, On).Value
+            .Should().Be(Pending(TimeSpan.FromSeconds(30), Now + TimeSpan.FromSeconds(30)), "the loss plus the timeout, not plus the toleration");
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromDays(365)), On).Value
+            .Should().BeOfType<ForceDeletePod>();
+    }
+
+    [Fact]
+    public void Evicted_pods_with_an_unlimited_and_a_huge_unreachable_toleration_get_the_same_decision()
+    {
+        var s = Singleton();
+        foreach (var lost in new[] { LostFor(TimeSpan.FromSeconds(30)), LostFor(TimeSpan.FromDays(1)) })
+        {
+            foreach (var deletedAgo in new[] { TimeSpan.FromSeconds(10), TimeSpan.FromDays(1) })
+            {
+                var unlimited = Evicted(s, deletedAgo, createdAgo: TimeSpan.FromDays(2));
+                unlimited.Spec.Tolerations = [Unreachable(null)];
+                var huge = Evicted(s, deletedAgo, createdAgo: TimeSpan.FromDays(2));
+                huge.Spec.Tolerations = [Unreachable(1_000_000_000_000)];
+
+                var because = $"lost {lost.Since}, deleted {deletedAgo} ago";
+                var forUnlimited = Decide(s, new PodTerminating(unlimited), lost, On).Value;
+                var forHuge = Decide(s, new PodTerminating(huge), lost, On).Value;
+                if (forUnlimited is ForceDeletePod)
+                {
+                    forHuge.Should().BeOfType<ForceDeletePod>(because);
+                }
+                else
+                {
+                    forUnlimited.Should().BeOfType<Wait>(because);
+                    forHuge.Should().Be(forUnlimited, because);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void A_pod_created_after_the_loss_counts_its_toleration_from_its_creation()
+    {
+        // Bound to the node after it was lost (e.g. a left-behind pod created just before its
+        // Singleton was deleted): the taint manager evicts it 300 seconds after it appeared. (An
+        // evicted pod has no toleration term, and its creation plus the timeout is a term of its own.)
+        var s = Singleton();
+        var raw = Deleted(s, TimeSpan.FromSeconds(60), createdAgo: TimeSpan.FromSeconds(350));
+        raw.Spec.Tolerations = [Unreachable(300)];
+
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromMinutes(10)), On).Value
+            .Should().Be(Pending(TimeSpan.FromSeconds(10), Now + TimeSpan.FromSeconds(10)));
+        raw.Metadata.CreationTimestamp = Now - TimeSpan.FromSeconds(360);
+        Decide(s, new PodTerminating(raw), LostFor(TimeSpan.FromMinutes(10)), On).Value
             .Should().BeOfType<ForceDeletePod>();
     }
 
@@ -243,6 +541,8 @@ public sealed class NodeLossTests
     [InlineData(null, "Exists", null, null, null, true)]
     [InlineData("", "Exists", null, "NoExecute", null, true)]
     [InlineData("node.kubernetes.io/unreachable", "Exists", null, "NoExecute", 300L, false)]
+    [InlineData("node.kubernetes.io/unreachable", "Exists", null, "NoExecute", SingletonReconciler.UnlimitedTolerationSeconds - 1, false)]
+    [InlineData("node.kubernetes.io/unreachable", "Exists", null, "NoExecute", SingletonReconciler.UnlimitedTolerationSeconds, true)]
     [InlineData("node.kubernetes.io/unreachable", "Equal", "x", "NoExecute", null, false)]
     [InlineData("node.kubernetes.io/unreachable", "Exists", null, "NoSchedule", null, false)]
     [InlineData("node.kubernetes.io/not-ready", "Exists", null, "NoExecute", null, false)]
@@ -284,7 +584,56 @@ public sealed class NodeLossTests
         var action = Decide(s, pod, LostFor(TimeSpan.FromMinutes(1)), On);
 
         Compute(s, pod, NoStorage, action, Now).Conditions.Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "NodeLost"
-            && c.Message == $"Node {NodeName} is not responding, but the pod tolerates node.kubernetes.io/unreachable indefinitely, so Kubernetes will never evict it and it will not be recovered.");
+            && c.Message == $"Node {NodeName} is not responding, but the pod tolerates node.kubernetes.io/unreachable with no time limit (or one of 100 years or more), so Kubernetes will not evict it and the operator will not recover it. Once you know the node is down, taint it out of service, delete the Node object, or force-delete the pod; give the toleration a time limit in the pod template so a later loss is recovered.");
+    }
+
+    [Fact]
+    public void A_refused_node_read_changes_no_decision()
+    {
+        // Nothing is ever force-deleted on a node that could not be read; every decision is the
+        // one for a node that was not checked.
+        var forbidden = new NodeForbidden(NodeName, "HTTP 403: nodes is forbidden");
+        foreach (var s in new[] { Singleton(), Singleton(x => x.Spec.Suspend = true) })
+        {
+            foreach (var pod in new PodState[]
+            {
+                new PodRunning(PodOn(s)),
+                new PodDrifted(PodOn(s), "old", "new"),
+                new PodTerminating(Evicted(s, TimeSpan.FromDays(1), TimeSpan.FromDays(2))),
+                new PodFailed(PodOn(s)),
+            })
+            {
+                Decide(s, pod, forbidden, On).Should().Be(Decide(s, pod, new NodeNotChecked(), On), $"{pod.Value}");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("terminating", "The pod is still terminating")]
+    [InlineData("not ready", "The pod is not ready")]
+    public void A_refused_node_read_says_node_loss_recovery_cannot_work(string state, string start)
+    {
+        var s = Singleton();
+        PodState pod = state == "terminating" ? new PodTerminating(Evicted(s, TimeSpan.FromMinutes(1))) : new PodRunning(PodOn(s));
+        var forbidden = new NodeForbidden(NodeName, "HTTP 403: nodes \"worker-1\" is forbidden");
+        var action = Decide(s, pod, forbidden, On);
+
+        var ready = StatusCalculator.Compute(s, pod, NoStorage, new PodsListed([]), [], [], action, Now, forbidden).Conditions.Single(c => c.Type == Conditions.Ready);
+
+        ready.Status.Should().Be("False");
+        ready.Reason.Should().Be("NodeForbidden");
+        ready.Message.Should().Be($"{start}, and node-loss recovery cannot check its node {NodeName}: the operator may not get nodes (HTTP 403: nodes \"worker-1\" is forbidden). If the node is lost, the pod is not recovered until the operator is granted get on nodes.");
+    }
+
+    [Fact]
+    public void A_refused_node_read_says_nothing_about_a_ready_pod()
+    {
+        var s = Singleton();
+        var pod = new PodRunning(PodOn(s, ready: true));
+        var forbidden = new NodeForbidden(NodeName, "HTTP 403");
+
+        StatusCalculator.Compute(s, pod, NoStorage, new PodsListed([]), [], [], new UpdateStatus(), Now, forbidden).Conditions
+            .Should().Contain(c => c.Type == Conditions.Ready && c.Reason == "PodReady");
     }
 
     [Fact]
@@ -292,7 +641,7 @@ public sealed class NodeLossTests
     {
         var s = Singleton();
 
-        Decide(s, new PodRunning(PodOn(s)), new NodeLost(NodeName, null), On).Value
+        Decide(s, new PodRunning(PodOn(s)), new NodeLost(NodeName, null, null), On).Value
             .Should().Be(new Wait(WaitReason.PodTerminating, SingletonReconciler.RequeueTerminating));
     }
 
@@ -304,7 +653,7 @@ public sealed class NodeLossTests
 
         Decide(optedIn, new PodTerminating(Evicted(optedIn, TimeSpan.FromSeconds(30))), LostFor(TimeSpan.FromMinutes(6)), Off).Value.Should().BeOfType<ForceDeletePod>();
         Decide(optedIn, new PodTerminating(Evicted(optedIn, TimeSpan.FromSeconds(29))), LostFor(TimeSpan.FromMinutes(6)), Off).Value
-            .Should().Be(new Wait(WaitReason.NodeLostRecoveryPending, TimeSpan.FromSeconds(1)));
+            .Should().Be(Pending(TimeSpan.FromSeconds(1), Now + TimeSpan.FromSeconds(1)));
         Decide(optedOut, new PodTerminating(Evicted(optedOut, TimeSpan.FromDays(1))), LostFor(TimeSpan.FromDays(1)), On).Value
             .Should().Be(new Wait(WaitReason.NodeLost, SingletonReconciler.RequeueBlocked));
     }
@@ -328,8 +677,9 @@ public sealed class NodeLossTests
 
         Decide(s, new PodForeign(pod), LostFor(TimeSpan.FromDays(1)), On).Value
             .Should().Be(new Wait(WaitReason.NameConflict, SingletonReconciler.RequeueBlocked));
+        // Still never touched, but reported as what it is rather than as an ordinary terminating pod.
         Decide(s, new PodTerminating(Terminating(pod)), LostFor(TimeSpan.FromDays(1)), On).Value
-            .Should().Be(new Wait(WaitReason.PodTerminating, SingletonReconciler.RequeueTerminating));
+            .Should().Be(new Wait(WaitReason.NodeLostForeignPod, SingletonReconciler.RequeueBlocked));
     }
 
     [Fact]
@@ -352,10 +702,13 @@ public sealed class NodeLossTests
     [Fact]
     public void A_deleting_singleton_is_left_to_garbage_collection()
     {
+        // Background propagation (no finalizer): only the garbage collector acts.
         var s = Singleton(x => x.Metadata.DeletionTimestamp = Now);
 
         Decide(s, new PodRunning(PodOn(s)), LostFor(TimeSpan.FromDays(1)), On).Value
-            .Should().Be(new Wait(WaitReason.SingletonDeleting, SingletonReconciler.RequeueTerminating));
+            .Should().Be(new Wait(WaitReason.SingletonDeleting, SingletonReconciler.RequeueBlocked));
+        Decide(s, new PodTerminating(Evicted(s, TimeSpan.FromHours(1), TimeSpan.FromHours(2))), LostFor(TimeSpan.FromDays(1)), On).Value
+            .Should().Be(new Wait(WaitReason.SingletonDeleting, SingletonReconciler.RequeueBlocked));
     }
 
     [Fact]

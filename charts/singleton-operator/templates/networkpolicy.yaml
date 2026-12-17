@@ -1,0 +1,63 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+# Opt-in (networkPolicy.enabled). Default deny for the operator pods, then:
+# - ingress: only to the probe/metrics port, only from networkPolicy.metrics.from. Kubelet probes
+#   come from the pod's own node, which most CNIs always allow whatever the policy says; on a CNI
+#   that does not, add the node CIDRs to networkPolicy.metrics.from.
+# - egress: the API server and DNS. The API server is not a pod, so it can only be matched by IP
+#   and port, and what the policy sees depends on the CNI: usually the endpoint behind the
+#   kubernetes Service after kube-proxy's DNAT (control-plane IPs, port 6443 on kubeadm/kind, 443
+#   on many managed clusters), not the Service's ClusterIP. The defaults allow both ports to any
+#   address; narrow them with apiServer.cidrs. Not on by default because a mismatch cuts the
+#   operator off from the API server, and then no Singleton pod is started or replaced.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "singleton-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "singleton-operator.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "singleton-operator.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- with $np.metrics.from }}
+  ingress:
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - port: {{ $.Values.metrics.port }}
+          protocol: TCP
+  {{- else }}
+  # No pod may connect (networkPolicy.metrics.from is empty).
+  ingress: []
+  {{- end }}
+  egress:
+    # Kubernetes API server.
+    - ports:
+        {{- range $np.apiServer.ports }}
+        - port: {{ . }}
+          protocol: TCP
+        {{- end }}
+      {{- with $np.apiServer.cidrs }}
+      to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    # DNS. The operator reaches the API server by the IP in KUBERNETES_SERVICE_HOST, so this is
+    # only for anything that resolves a name (kept so a policy never breaks name lookups).
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      {{- with $np.dns.to }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

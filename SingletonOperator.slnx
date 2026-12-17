@@ -5,6 +5,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Operator.Core.Tests/Operator.Core.Tests.csproj" />
+    <Project Path="tests/Operator.Tests/Operator.Tests.csproj" />
   </Folder>
   <Folder Name="/build/">
     <Project Path="build/CrdGen/CrdGen.csproj" />

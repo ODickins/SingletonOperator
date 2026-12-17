@@ -21,10 +21,8 @@ Assert-Tool docker
 
 $buildArgs = @()
 if ($Alpine) {
-    $buildArgs += @(
-        '--build-arg', 'SDK_IMAGE=mcr.microsoft.com/dotnet/sdk:11.0-alpine3.24-aot',
-        '--build-arg', 'RUNTIME_IMAGE=mcr.microsoft.com/dotnet/runtime-deps:11.0-alpine',
-        '--build-arg', 'RID=linux-musl-x64')
+    # The Dockerfile picks the musl RID for the host architecture (linux-musl-x64 or linux-musl-arm64).
+    $buildArgs += @('--build-arg', 'VARIANT=alpine')
 }
 
 Write-Step "docker build $Image`:$Tag"

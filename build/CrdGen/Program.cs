@@ -3,10 +3,12 @@
 // Usage: CrdGen <chart-dir>
 // Writes <chart-dir>/templates/crd-singletons.yaml and <chart-dir>/files/clusterrole-rules.yaml.
 using System.Reflection;
+using System.Text.Json.Nodes;
 using k8s;
 using k8s.Models;
 using KubeOps.Abstractions.Rbac;
 using KubeOps.Transpiler;
+using SingletonOperator.CrdGen;
 
 if (args.Length != 1)
 {
@@ -40,6 +42,8 @@ crd.Metadata.Labels = null;
 // Never let `helm uninstall` delete the CRD: that would cascade to every Singleton.
 crd.Metadata.Annotations = new Dictionary<string, string> { ["helm.sh/resource-policy"] = "keep" };
 
+var kubernetesApiVersion = KubernetesApiVersion();
+
 // KubeOps emits ObjectMeta as a bare `type: object`. In a structural schema that prunes
 // everything under spec.template.metadata, which would silently drop template labels and
 // annotations. Describe the two fields the operator honours.
@@ -67,6 +71,22 @@ foreach (var version in crd.Spec.Versions)
         Description = "Labels and annotations copied onto the pod. Other metadata fields are not used.",
         Properties = new Dictionary<string, V1JSONSchemaProps> { ["labels"] = stringMap, ["annotations"] = stringMap },
     };
+
+    // The pod schema is the KubernetesClient model, so it is as new as that package. Say which
+    // Kubernetes version that is, so `kubectl explain` tells users why a newer pod field is refused.
+    template.Description += $" Pod fields are those of the Kubernetes {kubernetesApiVersion} API; fields added in later Kubernetes versions are not accepted.";
+
+    PodSchemaMarkers.Apply(template, typeof(V1PodTemplateSpec), "spec.template");
+
+    // Refuse to write a CRD the API server would reject: the whole schema, not only the template,
+    // because the transpiler's output for the Singleton's own fields can break the same rules.
+    var violations = StructuralSchema.Violations((JsonObject)JsonNode.Parse(KubernetesJson.Serialize(root))!);
+    if (violations.Count > 0)
+    {
+        Console.Error.WriteLine($"generated CRD version {version.Name} is not a valid structural schema:");
+        violations.ForEach(v => Console.Error.WriteLine("  " + v));
+        return 1;
+    }
 }
 
 var rbacAttributes = op.GetTypes()
@@ -121,6 +141,17 @@ static void FixSchema(V1JSONSchemaProps node, string path)
     {
         FixSchema(additional, path + "{}");
     }
+}
+
+// The Kubernetes minor version the KubernetesClient models were generated from ("1.37" for v1.37.0),
+// recorded in the package as k8s.GeneratedApiVersion.
+static string KubernetesApiVersion()
+{
+    var type = typeof(V1Pod).Assembly.GetType("k8s.GeneratedApiVersion", throwOnError: true)!;
+    var member = type.GetField("SwaggerVersion", BindingFlags.Public | BindingFlags.Static)
+        ?? throw new InvalidOperationException("k8s.GeneratedApiVersion.SwaggerVersion not found in KubernetesClient");
+    var version = Version.Parse(((string)member.GetValue(null)!).TrimStart('v'));
+    return $"{version.Major}.{version.Minor}";
 }
 
 static V1JSONSchemaProps Quantity(string? description = null) => new()

@@ -1,5 +1,5 @@
 # Uptime Kuma as a Singleton: one pod, never two at once (its SQLite database must not be opened
-# by two processes), restarted if it fails, data on a 2Gi ReadWriteOnce volume.
+# by two processes), restarted if it fails, data on a 2Gi ReadWriteOncePod volume.
 #
 #   kubectl create namespace uptime-kuma
 #   kubectl apply -n uptime-kuma -f examples/uptime-kuma.yaml
@@ -9,17 +9,17 @@ kind: Singleton
 metadata:
   name: uptime-kuma
 spec:
-  # The claim (uptime-kuma-data) outlives the Singleton; delete it by hand to drop the data.
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: Retain
-  volumeClaims:
-    - metadata:
-        name: data
-      spec:
-        accessModes: [ReadWriteOnce]
-        resources:
-          requests:
-            storage: 2Gi
+  storage:
+    # The claim is uptime-kuma-data, mounted at /app/data in every container.
+    - name: data
+      size: 2Gi
+      mountPath: /app/data
+      # The default, written out: the claim outlives the Singleton; delete it by hand to drop the data.
+      retainOnDelete: true
+      # The default, written out: Kubernetes refuses any second pod that mounts the claim, so
+      # nothing else can open the database. Needs storage that supports it (most CSI drivers do);
+      # use [ReadWriteOnce] if the claim stays Pending. See docs/declaring-a-singleton.md#access-modes.
+      accessModes: [ReadWriteOncePod]
   template:
     metadata:
       labels:
@@ -44,9 +44,6 @@ spec:
               port: http
             initialDelaySeconds: 60
             periodSeconds: 20
-          volumeMounts:
-            - name: data
-              mountPath: /app/data
           resources:
             requests:
               cpu: 50m

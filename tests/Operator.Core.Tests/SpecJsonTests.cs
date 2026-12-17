@@ -52,19 +52,13 @@ public sealed class SpecJsonTests
     }
 
     [Fact]
-    public void The_example_reads_its_claims_from_volumeClaims()
+    public void The_example_reads_its_claims_from_storage()
     {
         var s = FromYaml(Example());
 
-        s.Spec.VolumeClaims.Should().ContainSingle().Which.Metadata.Name.Should().Be("data");
-    }
-
-    [Fact]
-    public void The_old_volumeClaimTemplates_field_is_not_read()
-    {
-        var s = FromYaml(Example().Replace("  volumeClaims:", "  volumeClaimTemplates:", StringComparison.Ordinal));
-
-        s.Spec.VolumeClaims.Should().BeNull();
+        var entry = s.Spec.Storage.Should().ContainSingle().Subject;
+        entry.Name.Should().Be("data");
+        entry.MountPath.Should().Be("/app/data");
     }
 
     [Fact]
@@ -72,7 +66,7 @@ public sealed class SpecJsonTests
     {
         FromYaml(Example()).Spec.Suspend.Should().BeNull("omitted means running");
 
-        var suspended = FromYaml(Example().Replace("  volumeClaims:", "  suspend: true\n  volumeClaims:", StringComparison.Ordinal));
+        var suspended = FromYaml(Example().Replace("  storage:", "  suspend: true\n  storage:", StringComparison.Ordinal));
 
         suspended.Spec.Suspend.Should().BeTrue();
     }

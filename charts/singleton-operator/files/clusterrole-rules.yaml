@@ -5,10 +5,8 @@
   - events
   verbs:
   - get
-  - list
   - create
   - update
-  - patch
 - apiGroups:
   - ""
   resources:

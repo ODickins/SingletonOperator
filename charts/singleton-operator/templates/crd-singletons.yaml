@@ -54,15 +54,15 @@ spec:
           spec:
             properties:
               nodeLossRecovery:
-                description: "Recover automatically when the pod's node stops responding (Ready=Unknown): once Kubernetes has evicted the pod and its deletion deadline plus timeoutSeconds has passed, the pod is force-deleted so a replacement can start on another node. A pod that was already being deleted when the node was lost also waits as long as an eviction would have: the loss plus its node.kubernetes.io/unreachable toleration plus timeoutSeconds. Unset fields use the operator's defaults (Helm values nodeLossRecovery.*)."
+                description: "Recover automatically when the pod's node stops responding (Ready=Unknown) and Kubernetes is evicting from it. Once the pod is being deleted, it is force-deleted so a replacement can start on another node, when timeoutSeconds has passed after the latest of: its deletion deadline; the loss, the eviction taint or the pod's creation, whichever came last; and, if Kubernetes evicted it, the eviction. A pod that is being deleted without an eviction (before the loss, or by hand or the garbage collector) also waits timeoutSeconds after its node.kubernetes.io/unreachable toleration, counted from the loss, the eviction taint or the pod's creation, whichever came last. Unset fields use the operator's defaults (Helm values nodeLossRecovery.*)."
                 nullable: true
                 properties:
                   enabled:
-                    description: 'Force-delete the evicted pod of a lost node so it can be recreated elsewhere. WARNING: a node that is only partitioned may still be running the old container, so two copies can briefly run at once. A pod whose matching node.kubernetes.io/unreachable tolerations are all unlimited (including a key-less Exists toleration) is never evicted, so it is never recovered; recovery also waits while Kubernetes pauses evictions during large or total zone outages. Unset uses the operator default.'
+                    description: 'Force-delete the evicted pod of a lost node so it can be recreated elsewhere. WARNING: a node that is only partitioned may still be running the old container, so two copies can briefly run at once. A pod whose matching node.kubernetes.io/unreachable tolerations are all unlimited (including a key-less Exists toleration, and counting a limit of 100 years or more as unlimited) and that Kubernetes has not evicted is never recovered; recovery also waits while Kubernetes pauses evictions during large or total zone outages. Unset uses the operator default.'
                     nullable: true
                     type: boolean
                   timeoutSeconds:
-                    description: Seconds to wait after the pod's deletionTimestamp (which already includes its termination grace period) before force-deleting it, and at least this long after the pod's creation (for a pod deleted before the node was lost, also after the loss plus its unreachable toleration). A delay, not proof the containers stopped. Unset uses the operator default (60).
+                    description: "Seconds to wait before the pod is force-deleted, counted from the latest of: its deletionTimestamp (which already includes its termination grace period); the loss, the eviction taint or the pod's creation, whichever came last; and, if Kubernetes evicted it, the eviction. For a pod deleted without an eviction, also from the end of its unreachable toleration, counted from the loss, the eviction taint or the pod's creation, whichever came last. A delay, not proof the containers stopped. Unset uses the operator default (60)."
                     exclusiveMaximum: false
                     exclusiveMinimum: false
                     format: int32
@@ -71,45 +71,68 @@ spec:
                     nullable: true
                     type: integer
                 type: object
-              persistentVolumeClaimRetentionPolicy:
-                description: 'What happens to the claims when the Singleton is deleted, as in a StatefulSet. Defaults to whenDeleted: Retain.'
-                nullable: true
-                properties:
-                  whenDeleted:
-                    description: Retain keeps the claims when the Singleton is deleted; Delete removes them with it. Defaults to Retain.
-                    enum:
-                    - Retain
-                    - Delete
-                    nullable: true
-                    type: string
-                  whenScaled:
-                    description: "Accepted so a StatefulSet's policy can be pasted in unchanged. It has no effect: a Singleton never scales."
-                    enum:
-                    - Retain
-                    - Delete
-                    nullable: true
-                    type: string
-                type: object
               storage:
-                description: 'Removed: use volumeClaims and persistentVolumeClaimRetentionPolicy. Still honoured for Singletons created before the change (with a Warning event); new Singletons cannot set it.'
+                description: Persistent storage for the pod. For each entry the operator creates a PersistentVolumeClaim (named <singleton>-<name> unless claimName is set), adds a pod volume called name that refers to it, and mounts it at mountPath in every container and init container.
                 items:
                   properties:
-                    mountPath:
-                      maxLength: 256
+                    accessModes:
+                      description: Access modes of the claim, set when it is created. Defaults to [ReadWriteOncePod], which needs a CSI driver that supports it; set [ReadWriteOnce] for storage that does not.
+                      items:
+                        type: string
+                      maxItems: 4
+                      nullable: true
+                      type: array
+                      x-kubernetes-validations:
+                      - message: accessModes may only contain ReadWriteOnce, ReadOnlyMany, ReadWriteMany and ReadWriteOncePod
+                        rule: self.all(m, m in ['ReadWriteOnce', 'ReadOnlyMany', 'ReadWriteMany', 'ReadWriteOncePod'])
+                    annotations:
+                      additionalProperties:
+                        type: string
+                      description: Annotations for the claim, set when it is created.
+                      nullable: true
+                      type: object
+                    claimName:
+                      description: Name of the claim. Defaults to <singleton>-<name>. Set it to take over an existing claim, for example data-web-0 left behind by StatefulSet web; label that claim odickins.github.io/singleton=<singleton> to hand it over. Changing it points the pod at a different claim and recreates the pod.
+                      maxLength: 253
                       minLength: 1
                       nullable: true
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    labels:
+                      additionalProperties:
+                        type: string
+                      description: Labels for the claim, set when it is created.
+                      nullable: true
+                      type: object
+                    mountPath:
+                      description: "Where the volume is mounted, in every container and init container. With volumeMode: Block this is the devicePath of a volumeDevices entry instead of a volumeMount. A volumeMount (Block: volumeDevice) in spec.template at the same path that names this entry's volume is kept as written (subPath, readOnly and the like apply); one at that path for any other volume, or in the list that does not suit volumeMode, is replaced. Changing it recreates the pod."
+                      maxLength: 256
+                      minLength: 1
                       pattern: ^(/[^/]+)+$
                       type: string
                     name:
+                      description: Name of the pod volume. The claim is <singleton>-<name> unless claimName is set, so changing it means a new, empty claim unless claimName is set.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     retainOnDelete:
+                      description: Keep the claim (and its data) when the Singleton is deleted. Defaults to true; false gives the claim an owner reference to the Singleton, so it is deleted with it. Can be changed at any time.
                       nullable: true
                       type: boolean
                     size:
-                      nullable: true
+                      description: Requested size of the claim, e.g. 2Gi. Changing it later neither resizes the claim nor restarts the pod; the StorageBound condition reports the difference.
                       pattern: ^(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE][+-]?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                       type: string
                     storageClassName:
+                      description: Storage class for the claim. Omit to use the cluster default. A class cannot change after the claim is created.
+                      nullable: true
+                      type: string
+                    volumeMode:
+                      description: Filesystem (the default) mounts the volume at mountPath; Block attaches it as a raw block device at mountPath (volumeDevices). Set when the claim is created; changing it recreates the pod.
+                      enum:
+                      - Filesystem
+                      - Block
                       nullable: true
                       type: string
                   required:
@@ -117,17 +140,23 @@ spec:
                   - name
                   - size
                   type: object
+                maxItems: 16
                 nullable: true
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: every storage entry needs its own claimName
+                  rule: self.all(a, !has(a.claimName) || self.exists_one(b, has(b.claimName) && b.claimName == a.claimName))
+                - message: every storage entry needs its own mountPath
+                  rule: self.all(a, self.exists_one(b, b.mountPath == a.mountPath))
               suspend:
                 description: 'Stop the workload without removing the Singleton: true deletes the pod (gracefully) and creates none until it is set back to false or removed. Claims and their data are kept. Defaults to false.'
                 nullable: true
                 type: boolean
               template:
-                description: Template for the single pod. restartPolicy is forced to Always.
+                description: Template for the single pod. restartPolicy is forced to Always. Pod fields are those of the Kubernetes 1.37 API; fields added in later Kubernetes versions are not accepted.
                 properties:
                   metadata:
                     description: Labels and annotations copied onto the pod. Other metadata fields are not used.
@@ -167,8 +196,10 @@ spec:
                                                 items:
                                                   type: string
                                                 type: array
+                                                x-kubernetes-list-type: atomic
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         matchFields:
                                           items:
                                             properties:
@@ -180,14 +211,18 @@ spec:
                                                 items:
                                                   type: string
                                                 type: array
+                                                x-kubernetes-list-type: atomic
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                       type: object
+                                      x-kubernetes-map-type: atomic
                                     weight:
                                       format: int32
                                       type: integer
                                   type: object
                                 type: array
+                                x-kubernetes-list-type: atomic
                               requiredDuringSchedulingIgnoredDuringExecution:
                                 properties:
                                   nodeSelectorTerms:
@@ -204,8 +239,10 @@ spec:
                                                 items:
                                                   type: string
                                                 type: array
+                                                x-kubernetes-list-type: atomic
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         matchFields:
                                           items:
                                             properties:
@@ -217,11 +254,16 @@ spec:
                                                 items:
                                                   type: string
                                                 type: array
+                                                x-kubernetes-list-type: atomic
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                       type: object
+                                      x-kubernetes-map-type: atomic
                                     type: array
+                                    x-kubernetes-list-type: atomic
                                 type: object
+                                x-kubernetes-map-type: atomic
                             type: object
                           podAffinity:
                             properties:
@@ -243,21 +285,26 @@ spec:
                                                     items:
                                                       type: string
                                                     type: array
+                                                    x-kubernetes-list-type: atomic
                                                 type: object
                                               type: array
+                                              x-kubernetes-list-type: atomic
                                             matchLabels:
                                               additionalProperties:
                                                 type: string
                                               type: object
                                           type: object
+                                          x-kubernetes-map-type: atomic
                                         matchLabelKeys:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         mismatchLabelKeys:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         namespaceSelector:
                                           properties:
                                             matchExpressions:
@@ -271,17 +318,21 @@ spec:
                                                     items:
                                                       type: string
                                                     type: array
+                                                    x-kubernetes-list-type: atomic
                                                 type: object
                                               type: array
+                                              x-kubernetes-list-type: atomic
                                             matchLabels:
                                               additionalProperties:
                                                 type: string
                                               type: object
                                           type: object
+                                          x-kubernetes-map-type: atomic
                                         namespaces:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         topologyKey:
                                           type: string
                                       type: object
@@ -290,6 +341,7 @@ spec:
                                       type: integer
                                   type: object
                                 type: array
+                                x-kubernetes-list-type: atomic
                               requiredDuringSchedulingIgnoredDuringExecution:
                                 items:
                                   properties:
@@ -306,21 +358,26 @@ spec:
                                                 items:
                                                   type: string
                                                 type: array
+                                                x-kubernetes-list-type: atomic
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         matchLabels:
                                           additionalProperties:
                                             type: string
                                           type: object
                                       type: object
+                                      x-kubernetes-map-type: atomic
                                     matchLabelKeys:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     mismatchLabelKeys:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     namespaceSelector:
                                       properties:
                                         matchExpressions:
@@ -334,21 +391,26 @@ spec:
                                                 items:
                                                   type: string
                                                 type: array
+                                                x-kubernetes-list-type: atomic
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         matchLabels:
                                           additionalProperties:
                                             type: string
                                           type: object
                                       type: object
+                                      x-kubernetes-map-type: atomic
                                     namespaces:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     topologyKey:
                                       type: string
                                   type: object
                                 type: array
+                                x-kubernetes-list-type: atomic
                             type: object
                           podAntiAffinity:
                             properties:
@@ -370,21 +432,26 @@ spec:
                                                     items:
                                                       type: string
                                                     type: array
+                                                    x-kubernetes-list-type: atomic
                                                 type: object
                                               type: array
+                                              x-kubernetes-list-type: atomic
                                             matchLabels:
                                               additionalProperties:
                                                 type: string
                                               type: object
                                           type: object
+                                          x-kubernetes-map-type: atomic
                                         matchLabelKeys:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         mismatchLabelKeys:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         namespaceSelector:
                                           properties:
                                             matchExpressions:
@@ -398,17 +465,21 @@ spec:
                                                     items:
                                                       type: string
                                                     type: array
+                                                    x-kubernetes-list-type: atomic
                                                 type: object
                                               type: array
+                                              x-kubernetes-list-type: atomic
                                             matchLabels:
                                               additionalProperties:
                                                 type: string
                                               type: object
                                           type: object
+                                          x-kubernetes-map-type: atomic
                                         namespaces:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         topologyKey:
                                           type: string
                                       type: object
@@ -417,6 +488,7 @@ spec:
                                       type: integer
                                   type: object
                                 type: array
+                                x-kubernetes-list-type: atomic
                               requiredDuringSchedulingIgnoredDuringExecution:
                                 items:
                                   properties:
@@ -433,21 +505,26 @@ spec:
                                                 items:
                                                   type: string
                                                 type: array
+                                                x-kubernetes-list-type: atomic
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         matchLabels:
                                           additionalProperties:
                                             type: string
                                           type: object
                                       type: object
+                                      x-kubernetes-map-type: atomic
                                     matchLabelKeys:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     mismatchLabelKeys:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     namespaceSelector:
                                       properties:
                                         matchExpressions:
@@ -461,21 +538,26 @@ spec:
                                                 items:
                                                   type: string
                                                 type: array
+                                                x-kubernetes-list-type: atomic
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         matchLabels:
                                           additionalProperties:
                                             type: string
                                           type: object
                                       type: object
+                                      x-kubernetes-map-type: atomic
                                     namespaces:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     topologyKey:
                                       type: string
                                   type: object
                                 type: array
+                                x-kubernetes-list-type: atomic
                             type: object
                         type: object
                       automountServiceAccountToken:
@@ -488,10 +570,12 @@ spec:
                               items:
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             command:
                               items:
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             env:
                               items:
                                 properties:
@@ -511,6 +595,7 @@ spec:
                                             nullable: true
                                             type: boolean
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       fieldRef:
                                         properties:
                                           apiVersion:
@@ -518,6 +603,7 @@ spec:
                                           fieldPath:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       fileKeyRef:
                                         properties:
                                           key:
@@ -530,6 +616,7 @@ spec:
                                           volumeName:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       resourceFieldRef:
                                         properties:
                                           containerName:
@@ -539,6 +626,7 @@ spec:
                                           resource:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       secretKeyRef:
                                         properties:
                                           key:
@@ -549,9 +637,15 @@ spec:
                                             nullable: true
                                             type: boolean
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                     type: object
+                                required:
+                                - name
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - name
+                              x-kubernetes-list-type: map
                             envFrom:
                               items:
                                 properties:
@@ -575,6 +669,7 @@ spec:
                                     type: object
                                 type: object
                               type: array
+                              x-kubernetes-list-type: atomic
                             image:
                               type: string
                             imagePullPolicy:
@@ -589,6 +684,7 @@ spec:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                       type: object
                                     httpGet:
                                       properties:
@@ -603,6 +699,7 @@ spec:
                                                 type: string
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         path:
                                           type: string
                                         port:
@@ -634,6 +731,7 @@ spec:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                       type: object
                                     httpGet:
                                       properties:
@@ -648,6 +746,7 @@ spec:
                                                 type: string
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         path:
                                           type: string
                                         port:
@@ -682,6 +781,7 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 failureThreshold:
                                   format: int32
@@ -710,6 +810,7 @@ spec:
                                             type: string
                                         type: object
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     path:
                                       type: string
                                     port:
@@ -764,9 +865,16 @@ spec:
                                   name:
                                     type: string
                                   protocol:
+                                    default: TCP
                                     type: string
+                                required:
+                                - containerPort
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - containerPort
+                              - protocol
+                              x-kubernetes-list-type: map
                             readinessProbe:
                               properties:
                                 exec:
@@ -775,6 +883,7 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 failureThreshold:
                                   format: int32
@@ -803,6 +912,7 @@ spec:
                                             type: string
                                         type: object
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     path:
                                       type: string
                                     port:
@@ -849,6 +959,7 @@ spec:
                                     type: string
                                 type: object
                               type: array
+                              x-kubernetes-list-type: atomic
                             resources:
                               properties:
                                 claims:
@@ -858,8 +969,13 @@ spec:
                                         type: string
                                       request:
                                         type: string
+                                    required:
+                                    - name
                                     type: object
                                   type: array
+                                  x-kubernetes-list-map-keys:
+                                  - name
+                                  x-kubernetes-list-type: map
                                 limits:
                                   additionalProperties:
                                     anyOf:
@@ -891,12 +1007,13 @@ spec:
                                       values:
                                         items:
                                           format: int32
-                                          nullable: true
                                           type: integer
                                         type: array
+                                        x-kubernetes-list-type: set
                                     type: object
                                 type: object
                               type: array
+                              x-kubernetes-list-type: atomic
                             securityContext:
                               properties:
                                 allowPrivilegeEscalation:
@@ -915,10 +1032,12 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     drop:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 privileged:
                                   nullable: true
@@ -978,6 +1097,7 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 failureThreshold:
                                   format: int32
@@ -1006,6 +1126,7 @@ spec:
                                             type: string
                                         type: object
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     path:
                                       type: string
                                     port:
@@ -1063,8 +1184,13 @@ spec:
                                     type: string
                                   name:
                                     type: string
+                                required:
+                                - devicePath
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - devicePath
+                              x-kubernetes-list-type: map
                             volumeMounts:
                               items:
                                 properties:
@@ -1072,6 +1198,7 @@ spec:
                                     items:
                                       type: string
                                     type: array
+                                    x-kubernetes-list-type: set
                                   mountPath:
                                     type: string
                                   mountPropagation:
@@ -1087,18 +1214,29 @@ spec:
                                     type: string
                                   subPathExpr:
                                     type: string
+                                required:
+                                - mountPath
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - mountPath
+                              x-kubernetes-list-type: map
                             workingDir:
                               type: string
+                          required:
+                          - name
                           type: object
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       dnsConfig:
                         properties:
                           nameservers:
                             items:
                               type: string
                             type: array
+                            x-kubernetes-list-type: atomic
                           options:
                             items:
                               properties:
@@ -1108,10 +1246,12 @@ spec:
                                   type: string
                               type: object
                             type: array
+                            x-kubernetes-list-type: atomic
                           searches:
                             items:
                               type: string
                             type: array
+                            x-kubernetes-list-type: atomic
                         type: object
                       dnsPolicy:
                         type: string
@@ -1125,10 +1265,12 @@ spec:
                               items:
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             command:
                               items:
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             env:
                               items:
                                 properties:
@@ -1148,6 +1290,7 @@ spec:
                                             nullable: true
                                             type: boolean
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       fieldRef:
                                         properties:
                                           apiVersion:
@@ -1155,6 +1298,7 @@ spec:
                                           fieldPath:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       fileKeyRef:
                                         properties:
                                           key:
@@ -1167,6 +1311,7 @@ spec:
                                           volumeName:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       resourceFieldRef:
                                         properties:
                                           containerName:
@@ -1176,6 +1321,7 @@ spec:
                                           resource:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       secretKeyRef:
                                         properties:
                                           key:
@@ -1186,9 +1332,15 @@ spec:
                                             nullable: true
                                             type: boolean
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                     type: object
+                                required:
+                                - name
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - name
+                              x-kubernetes-list-type: map
                             envFrom:
                               items:
                                 properties:
@@ -1212,6 +1364,7 @@ spec:
                                     type: object
                                 type: object
                               type: array
+                              x-kubernetes-list-type: atomic
                             image:
                               type: string
                             imagePullPolicy:
@@ -1226,6 +1379,7 @@ spec:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                       type: object
                                     httpGet:
                                       properties:
@@ -1240,6 +1394,7 @@ spec:
                                                 type: string
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         path:
                                           type: string
                                         port:
@@ -1271,6 +1426,7 @@ spec:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                       type: object
                                     httpGet:
                                       properties:
@@ -1285,6 +1441,7 @@ spec:
                                                 type: string
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         path:
                                           type: string
                                         port:
@@ -1319,6 +1476,7 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 failureThreshold:
                                   format: int32
@@ -1347,6 +1505,7 @@ spec:
                                             type: string
                                         type: object
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     path:
                                       type: string
                                     port:
@@ -1401,9 +1560,16 @@ spec:
                                   name:
                                     type: string
                                   protocol:
+                                    default: TCP
                                     type: string
+                                required:
+                                - containerPort
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - containerPort
+                              - protocol
+                              x-kubernetes-list-type: map
                             readinessProbe:
                               properties:
                                 exec:
@@ -1412,6 +1578,7 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 failureThreshold:
                                   format: int32
@@ -1440,6 +1607,7 @@ spec:
                                             type: string
                                         type: object
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     path:
                                       type: string
                                     port:
@@ -1486,6 +1654,7 @@ spec:
                                     type: string
                                 type: object
                               type: array
+                              x-kubernetes-list-type: atomic
                             resources:
                               properties:
                                 claims:
@@ -1495,8 +1664,13 @@ spec:
                                         type: string
                                       request:
                                         type: string
+                                    required:
+                                    - name
                                     type: object
                                   type: array
+                                  x-kubernetes-list-map-keys:
+                                  - name
+                                  x-kubernetes-list-type: map
                                 limits:
                                   additionalProperties:
                                     anyOf:
@@ -1528,12 +1702,13 @@ spec:
                                       values:
                                         items:
                                           format: int32
-                                          nullable: true
                                           type: integer
                                         type: array
+                                        x-kubernetes-list-type: set
                                     type: object
                                 type: object
                               type: array
+                              x-kubernetes-list-type: atomic
                             securityContext:
                               properties:
                                 allowPrivilegeEscalation:
@@ -1552,10 +1727,12 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     drop:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 privileged:
                                   nullable: true
@@ -1615,6 +1792,7 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 failureThreshold:
                                   format: int32
@@ -1643,6 +1821,7 @@ spec:
                                             type: string
                                         type: object
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     path:
                                       type: string
                                     port:
@@ -1702,8 +1881,13 @@ spec:
                                     type: string
                                   name:
                                     type: string
+                                required:
+                                - devicePath
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - devicePath
+                              x-kubernetes-list-type: map
                             volumeMounts:
                               items:
                                 properties:
@@ -1711,6 +1895,7 @@ spec:
                                     items:
                                       type: string
                                     type: array
+                                    x-kubernetes-list-type: set
                                   mountPath:
                                     type: string
                                   mountPropagation:
@@ -1726,12 +1911,22 @@ spec:
                                     type: string
                                   subPathExpr:
                                     type: string
+                                required:
+                                - mountPath
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - mountPath
+                              x-kubernetes-list-type: map
                             workingDir:
                               type: string
+                          required:
+                          - name
                           type: object
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       evictionResponders:
                         items:
                           properties:
@@ -1740,8 +1935,14 @@ spec:
                             priority:
                               format: int32
                               type: integer
+                          required:
+                          - name
                           type: object
+                          x-kubernetes-map-type: atomic
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       hostAliases:
                         items:
                           properties:
@@ -1749,10 +1950,16 @@ spec:
                               items:
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             ip:
                               type: string
+                          required:
+                          - ip
                           type: object
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - ip
+                        x-kubernetes-list-type: map
                       hostIPC:
                         nullable: true
                         type: boolean
@@ -1773,9 +1980,14 @@ spec:
                         items:
                           properties:
                             name:
+                              default: ""
                               type: string
                           type: object
+                          x-kubernetes-map-type: atomic
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       initContainers:
                         items:
                           properties:
@@ -1783,10 +1995,12 @@ spec:
                               items:
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             command:
                               items:
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             env:
                               items:
                                 properties:
@@ -1806,6 +2020,7 @@ spec:
                                             nullable: true
                                             type: boolean
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       fieldRef:
                                         properties:
                                           apiVersion:
@@ -1813,6 +2028,7 @@ spec:
                                           fieldPath:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       fileKeyRef:
                                         properties:
                                           key:
@@ -1825,6 +2041,7 @@ spec:
                                           volumeName:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       resourceFieldRef:
                                         properties:
                                           containerName:
@@ -1834,6 +2051,7 @@ spec:
                                           resource:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       secretKeyRef:
                                         properties:
                                           key:
@@ -1844,9 +2062,15 @@ spec:
                                             nullable: true
                                             type: boolean
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                     type: object
+                                required:
+                                - name
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - name
+                              x-kubernetes-list-type: map
                             envFrom:
                               items:
                                 properties:
@@ -1870,6 +2094,7 @@ spec:
                                     type: object
                                 type: object
                               type: array
+                              x-kubernetes-list-type: atomic
                             image:
                               type: string
                             imagePullPolicy:
@@ -1884,6 +2109,7 @@ spec:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                       type: object
                                     httpGet:
                                       properties:
@@ -1898,6 +2124,7 @@ spec:
                                                 type: string
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         path:
                                           type: string
                                         port:
@@ -1929,6 +2156,7 @@ spec:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                       type: object
                                     httpGet:
                                       properties:
@@ -1943,6 +2171,7 @@ spec:
                                                 type: string
                                             type: object
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         path:
                                           type: string
                                         port:
@@ -1977,6 +2206,7 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 failureThreshold:
                                   format: int32
@@ -2005,6 +2235,7 @@ spec:
                                             type: string
                                         type: object
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     path:
                                       type: string
                                     port:
@@ -2059,9 +2290,16 @@ spec:
                                   name:
                                     type: string
                                   protocol:
+                                    default: TCP
                                     type: string
+                                required:
+                                - containerPort
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - containerPort
+                              - protocol
+                              x-kubernetes-list-type: map
                             readinessProbe:
                               properties:
                                 exec:
@@ -2070,6 +2308,7 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 failureThreshold:
                                   format: int32
@@ -2098,6 +2337,7 @@ spec:
                                             type: string
                                         type: object
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     path:
                                       type: string
                                     port:
@@ -2144,6 +2384,7 @@ spec:
                                     type: string
                                 type: object
                               type: array
+                              x-kubernetes-list-type: atomic
                             resources:
                               properties:
                                 claims:
@@ -2153,8 +2394,13 @@ spec:
                                         type: string
                                       request:
                                         type: string
+                                    required:
+                                    - name
                                     type: object
                                   type: array
+                                  x-kubernetes-list-map-keys:
+                                  - name
+                                  x-kubernetes-list-type: map
                                 limits:
                                   additionalProperties:
                                     anyOf:
@@ -2186,12 +2432,13 @@ spec:
                                       values:
                                         items:
                                           format: int32
-                                          nullable: true
                                           type: integer
                                         type: array
+                                        x-kubernetes-list-type: set
                                     type: object
                                 type: object
                               type: array
+                              x-kubernetes-list-type: atomic
                             securityContext:
                               properties:
                                 allowPrivilegeEscalation:
@@ -2210,10 +2457,12 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     drop:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 privileged:
                                   nullable: true
@@ -2273,6 +2522,7 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                   type: object
                                 failureThreshold:
                                   format: int32
@@ -2301,6 +2551,7 @@ spec:
                                             type: string
                                         type: object
                                       type: array
+                                      x-kubernetes-list-type: atomic
                                     path:
                                       type: string
                                     port:
@@ -2358,8 +2609,13 @@ spec:
                                     type: string
                                   name:
                                     type: string
+                                required:
+                                - devicePath
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - devicePath
+                              x-kubernetes-list-type: map
                             volumeMounts:
                               items:
                                 properties:
@@ -2367,6 +2623,7 @@ spec:
                                     items:
                                       type: string
                                     type: array
+                                    x-kubernetes-list-type: set
                                   mountPath:
                                     type: string
                                   mountPropagation:
@@ -2382,18 +2639,29 @@ spec:
                                     type: string
                                   subPathExpr:
                                     type: string
+                                required:
+                                - mountPath
                                 type: object
                               type: array
+                              x-kubernetes-list-map-keys:
+                              - mountPath
+                              x-kubernetes-list-type: map
                             workingDir:
                               type: string
+                          required:
+                          - name
                           type: object
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       nodeName:
                         type: string
                       nodeSelector:
                         additionalProperties:
                           type: string
                         type: object
+                        x-kubernetes-map-type: atomic
                       os:
                         properties:
                           name:
@@ -2422,6 +2690,7 @@ spec:
                               type: string
                           type: object
                         type: array
+                        x-kubernetes-list-type: atomic
                       resourceClaims:
                         items:
                           properties:
@@ -2431,8 +2700,13 @@ spec:
                               type: string
                             resourceClaimTemplateName:
                               type: string
+                          required:
+                          - name
                           type: object
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       resources:
                         properties:
                           claims:
@@ -2442,8 +2716,13 @@ spec:
                                   type: string
                                 request:
                                   type: string
+                              required:
+                              - name
                               type: object
                             type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
                           limits:
                             additionalProperties:
                               anyOf:
@@ -2472,8 +2751,13 @@ spec:
                           properties:
                             name:
                               type: string
+                          required:
+                          - name
                           type: object
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       schedulingGroup:
                         properties:
                           podGroupName:
@@ -2528,9 +2812,9 @@ spec:
                           supplementalGroups:
                             items:
                               format: int64
-                              nullable: true
                               type: integer
                             type: array
+                            x-kubernetes-list-type: atomic
                           supplementalGroupsPolicy:
                             type: string
                           sysctls:
@@ -2542,6 +2826,7 @@ spec:
                                   type: string
                               type: object
                             type: array
+                            x-kubernetes-list-type: atomic
                           windowsOptions:
                             properties:
                               gmsaCredentialSpec:
@@ -2588,6 +2873,7 @@ spec:
                               type: string
                           type: object
                         type: array
+                        x-kubernetes-list-type: atomic
                       topologySpreadConstraints:
                         items:
                           properties:
@@ -2604,17 +2890,21 @@ spec:
                                         items:
                                           type: string
                                         type: array
+                                        x-kubernetes-list-type: atomic
                                     type: object
                                   type: array
+                                  x-kubernetes-list-type: atomic
                                 matchLabels:
                                   additionalProperties:
                                     type: string
                                   type: object
                               type: object
+                              x-kubernetes-map-type: atomic
                             matchLabelKeys:
                               items:
                                 type: string
                               type: array
+                              x-kubernetes-list-type: atomic
                             maxSkew:
                               format: int32
                               type: integer
@@ -2630,8 +2920,15 @@ spec:
                               type: string
                             whenUnsatisfiable:
                               type: string
+                          required:
+                          - topologyKey
+                          - whenUnsatisfiable
                           type: object
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - topologyKey
+                        - whenUnsatisfiable
+                        x-kubernetes-list-type: map
                       volumes:
                         items:
                           properties:
@@ -2681,6 +2978,7 @@ spec:
                                   items:
                                     type: string
                                   type: array
+                                  x-kubernetes-list-type: atomic
                                 path:
                                   type: string
                                 readOnly:
@@ -2693,6 +2991,7 @@ spec:
                                     name:
                                       type: string
                                   type: object
+                                  x-kubernetes-map-type: atomic
                                 user:
                                   type: string
                               type: object
@@ -2708,6 +3007,7 @@ spec:
                                     name:
                                       type: string
                                   type: object
+                                  x-kubernetes-map-type: atomic
                                 volumeID:
                                   type: string
                               type: object
@@ -2738,6 +3038,7 @@ spec:
                                         type: integer
                                     type: object
                                   type: array
+                                  x-kubernetes-list-type: atomic
                                 name:
                                   type: string
                                 optional:
@@ -2755,6 +3056,7 @@ spec:
                                     name:
                                       type: string
                                   type: object
+                                  x-kubernetes-map-type: atomic
                                 readOnly:
                                   nullable: true
                                   type: boolean
@@ -2783,6 +3085,7 @@ spec:
                                           fieldPath:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       mode:
                                         format: int32
                                         nullable: true
@@ -2798,12 +3101,14 @@ spec:
                                           resource:
                                             type: string
                                         type: object
+                                        x-kubernetes-map-type: atomic
                                       user:
                                         format: int64
                                         nullable: true
                                         type: integer
                                     type: object
                                   type: array
+                                  x-kubernetes-list-type: atomic
                               type: object
                             emptyDir:
                               properties:
@@ -2841,6 +3146,7 @@ spec:
                                           items:
                                             type: string
                                           type: array
+                                          x-kubernetes-list-type: atomic
                                         dataSource:
                                           properties:
                                             apiGroup:
@@ -2850,6 +3156,7 @@ spec:
                                             name:
                                               type: string
                                           type: object
+                                          x-kubernetes-map-type: atomic
                                         dataSourceRef:
                                           properties:
                                             apiGroup:
@@ -2893,13 +3200,16 @@ spec:
                                                     items:
                                                       type: string
                                                     type: array
+                                                    x-kubernetes-list-type: atomic
                                                 type: object
                                               type: array
+                                              x-kubernetes-list-type: atomic
                                             matchLabels:
                                               additionalProperties:
                                                 type: string
                                               type: object
                                           type: object
+                                          x-kubernetes-map-type: atomic
                                         storageClassName:
                                           type: string
                                         volumeAttributesClassName:
@@ -2926,10 +3236,12 @@ spec:
                                   items:
                                     type: string
                                   type: array
+                                  x-kubernetes-list-type: atomic
                                 wwids:
                                   items:
                                     type: string
                                   type: array
+                                  x-kubernetes-list-type: atomic
                               type: object
                             flexVolume:
                               properties:
@@ -2949,6 +3261,7 @@ spec:
                                     name:
                                       type: string
                                   type: object
+                                  x-kubernetes-map-type: atomic
                               type: object
                             flocker:
                               properties:
@@ -3027,6 +3340,7 @@ spec:
                                   items:
                                     type: string
                                   type: array
+                                  x-kubernetes-list-type: atomic
                                 readOnly:
                                   nullable: true
                                   type: boolean
@@ -3035,6 +3349,7 @@ spec:
                                     name:
                                       type: string
                                   type: object
+                                  x-kubernetes-map-type: atomic
                                 targetPortal:
                                   type: string
                               type: object
@@ -3103,13 +3418,16 @@ spec:
                                                       items:
                                                         type: string
                                                       type: array
+                                                      x-kubernetes-list-type: atomic
                                                   type: object
                                                 type: array
+                                                x-kubernetes-list-type: atomic
                                               matchLabels:
                                                 additionalProperties:
                                                   type: string
                                                 type: object
                                             type: object
+                                            x-kubernetes-map-type: atomic
                                           name:
                                             type: string
                                           optional:
@@ -3143,6 +3461,7 @@ spec:
                                                   type: integer
                                               type: object
                                             type: array
+                                            x-kubernetes-list-type: atomic
                                           name:
                                             type: string
                                           optional:
@@ -3161,6 +3480,7 @@ spec:
                                                     fieldPath:
                                                       type: string
                                                   type: object
+                                                  x-kubernetes-map-type: atomic
                                                 mode:
                                                   format: int32
                                                   nullable: true
@@ -3176,12 +3496,14 @@ spec:
                                                     resource:
                                                       type: string
                                                   type: object
+                                                  x-kubernetes-map-type: atomic
                                                 user:
                                                   format: int64
                                                   nullable: true
                                                   type: integer
                                               type: object
                                             type: array
+                                            x-kubernetes-list-type: atomic
                                         type: object
                                       podCertificate:
                                         properties:
@@ -3227,6 +3549,7 @@ spec:
                                                   type: integer
                                               type: object
                                             type: array
+                                            x-kubernetes-list-type: atomic
                                           name:
                                             type: string
                                           optional:
@@ -3250,6 +3573,7 @@ spec:
                                         type: object
                                     type: object
                                   type: array
+                                  x-kubernetes-list-type: atomic
                               type: object
                             quobyte:
                               properties:
@@ -3279,6 +3603,7 @@ spec:
                                   items:
                                     type: string
                                   type: array
+                                  x-kubernetes-list-type: atomic
                                 pool:
                                   type: string
                                 readOnly:
@@ -3289,6 +3614,7 @@ spec:
                                     name:
                                       type: string
                                   type: object
+                                  x-kubernetes-map-type: atomic
                                 user:
                                   type: string
                               type: object
@@ -3308,6 +3634,7 @@ spec:
                                     name:
                                       type: string
                                   type: object
+                                  x-kubernetes-map-type: atomic
                                 sslEnabled:
                                   nullable: true
                                   type: boolean
@@ -3347,6 +3674,7 @@ spec:
                                         type: integer
                                     type: object
                                   type: array
+                                  x-kubernetes-list-type: atomic
                                 optional:
                                   nullable: true
                                   type: boolean
@@ -3365,6 +3693,7 @@ spec:
                                     name:
                                       type: string
                                   type: object
+                                  x-kubernetes-map-type: atomic
                                 volumeName:
                                   type: string
                                 volumeNamespace:
@@ -3381,111 +3710,15 @@ spec:
                                 volumePath:
                                   type: string
                               type: object
+                          required:
+                          - name
                           type: object
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                     type: object
                 type: object
-              volumeClaims:
-                description: Claims for the pod. The operator creates one PersistentVolumeClaim per entry (named <singleton>-<metadata.name> unless claimName is set) and adds a pod volume called metadata.name that refers to it. Mount it with volumeMounts in spec.template, as with a StatefulSet's volumeClaimTemplates.
-                items:
-                  properties:
-                    apiVersion:
-                      description: Accepted so an entry copied from a StatefulSet's volumeClaimTemplates keeps its apiVersion and kind; ignored.
-                      nullable: true
-                      type: string
-                    claimName:
-                      description: Name of the claim. Defaults to <singleton>-<metadata.name>. Set it to take over an existing claim, for example data-web-0 left behind by StatefulSet web; label that claim odickins.github.io/singleton=<singleton> to hand it over. Changing it points the pod at a different claim and recreates the pod.
-                      maxLength: 253
-                      minLength: 1
-                      nullable: true
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                      type: string
-                    kind:
-                      description: Accepted so an entry copied from a StatefulSet's volumeClaimTemplates keeps its apiVersion and kind; ignored.
-                      nullable: true
-                      type: string
-                    metadata:
-                      description: Name of the pod volume (and, by default, part of the claim name), plus labels and annotations for the claim.
-                      properties:
-                        annotations:
-                          additionalProperties:
-                            type: string
-                          description: Annotations for the claim, set when it is created.
-                          nullable: true
-                          type: object
-                        creationTimestamp:
-                          description: 'Accepted so an exported StatefulSet entry (creationTimestamp: null) can be pasted in; ignored.'
-                          nullable: true
-                          type: string
-                        labels:
-                          additionalProperties:
-                            type: string
-                          description: Labels for the claim, set when it is created.
-                          nullable: true
-                          type: object
-                        name:
-                          description: Name of the pod volume; refer to it from volumeMounts. The claim is <singleton>-<name> unless claimName is set. Changing it means a new, empty claim unless claimName is set.
-                          maxLength: 63
-                          minLength: 1
-                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                          type: string
-                      required:
-                      - name
-                      type: object
-                    spec:
-                      description: 'Spec of the claim. Only used when the claim is created: the operator never edits an existing claim.'
-                      properties:
-                        accessModes:
-                          description: Access modes of the claim. Defaults to [ReadWriteOnce].
-                          items:
-                            type: string
-                          maxItems: 4
-                          nullable: true
-                          type: array
-                          x-kubernetes-validations:
-                          - message: accessModes may only contain ReadWriteOnce, ReadOnlyMany, ReadWriteMany and ReadWriteOncePod
-                            rule: self.all(m, m in ['ReadWriteOnce', 'ReadOnlyMany', 'ReadWriteMany', 'ReadWriteOncePod'])
-                        resources:
-                          description: Requested resources. Only requests.storage is used.
-                          properties:
-                            requests:
-                              properties:
-                                storage:
-                                  description: Requested size of the claim, e.g. 2Gi. Changing it later neither resizes the claim nor restarts the pod; the StorageBound condition reports the difference.
-                                  pattern: ^(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE][+-]?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                  type: string
-                              required:
-                              - storage
-                              type: object
-                          required:
-                          - requests
-                          type: object
-                        storageClassName:
-                          description: Storage class for the claim. Omit to use the cluster default. A class cannot change after the claim is created.
-                          nullable: true
-                          type: string
-                        volumeMode:
-                          description: Filesystem (the default) or Block.
-                          enum:
-                          - Filesystem
-                          - Block
-                          nullable: true
-                          type: string
-                      required:
-                      - resources
-                      type: object
-                  required:
-                  - metadata
-                  - spec
-                  type: object
-                maxItems: 16
-                nullable: true
-                type: array
-                x-kubernetes-validations:
-                - message: every volumeClaims entry needs its own metadata.name
-                  rule: self.all(a, self.exists_one(b, b.metadata.name == a.metadata.name))
-                - message: every volumeClaims entry needs its own claimName
-                  rule: self.all(a, !has(a.claimName) || self.exists_one(b, has(b.claimName) && b.claimName == a.claimName))
             required:
             - template
             type: object
@@ -3524,6 +3757,10 @@ spec:
                 description: Pod failures in a row, each within a short time of the pod starting. Drives the restart back-off; reset once a pod runs for a while.
                 format: int32
                 type: integer
+              lastFailedPodUID:
+                description: UID of the last failed pod counted in consecutiveFailures, so a failure is never counted twice.
+                nullable: true
+                type: string
               lastRestartTime:
                 format: date-time
                 nullable: true
@@ -3551,6 +3788,10 @@ spec:
                 nullable: true
                 type: string
               podName:
+                nullable: true
+                type: string
+              podUID:
+                description: UID of the latest pod restartCount accounts for. A pod of this Singleton with another UID was created without its restart being recorded (the status write failed), so the next reconcile counts it.
                 nullable: true
                 type: string
               restartCount:

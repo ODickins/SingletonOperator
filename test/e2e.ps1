@@ -111,10 +111,9 @@ function Wait-SingletonRunning([string] $Name, [int] $TimeoutSeconds = 180) {
 }
 
 function New-SingletonManifest([string] $Name, [string] $Message = 'v1', [bool] $Retain = $true, [int] $Grace = 8, [switch] $ExtraVolume, [string] $ClaimName) {
-    $whenDeleted = if ($Retain) { 'Retain' } else { 'Delete' }
-    # StatefulSet shape: volume claims at spec level, volumeMounts in the pod template.
-    $extraClaim = if ($ExtraVolume) { "`n    - metadata:`n        name: cache`n      spec:`n        accessModes: [ReadWriteOnce]`n        resources:`n          requests:`n            storage: 32Mi" } else { '' }
-    $extraMount = if ($ExtraVolume) { "`n            - name: cache`n              mountPath: /cache" } else { '' }
+    $retainOnDelete = if ($Retain) { 'true' } else { 'false' }
+    # spec.storage: the operator creates each claim and mounts it at mountPath in every container.
+    $extraClaim = if ($ExtraVolume) { "`n    - name: cache`n      size: 32Mi`n      mountPath: /cache`n      retainOnDelete: $retainOnDelete`n      accessModes: [ReadWriteOnce]" } else { '' }
     $claimNameLine = if ($ClaimName) { "`n      claimName: $ClaimName" } else { '' }
     # The container ignores SIGTERM, so every pod takes the full grace period to terminate.
     # That makes any overlap between old and new pod observable.
@@ -125,17 +124,12 @@ metadata:
   name: $Name
   namespace: $TestNs
 spec:
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: $whenDeleted
-    whenScaled: Retain
-  volumeClaims:
-    - metadata:
-        name: data
-      spec:
-        accessModes: [ReadWriteOnce]
-        resources:
-          requests:
-            storage: 64Mi$claimNameLine$extraClaim
+  storage:
+    - name: data
+      size: 64Mi
+      mountPath: /data
+      retainOnDelete: $retainOnDelete
+      accessModes: [ReadWriteOnce]$claimNameLine$extraClaim
   template:
     metadata:
       labels:
@@ -149,9 +143,6 @@ spec:
             - name: MESSAGE
               value: "$Message"
           command: ["sh", "-c", "trap '' TERM; echo `$MESSAGE > /data/message; while true; do sleep 1; done"]
-          volumeMounts:
-            - name: data
-              mountPath: /data$extraMount
           resources:
             requests: { cpu: 5m, memory: 8Mi }
             limits: { memory: 32Mi }
@@ -241,7 +232,7 @@ try {
         Wait-Until -Description 'PVC web-data Bound' -Condition { (kc get pvc web-data -n $TestNs -o 'jsonpath={.status.phase}') -eq 'Bound' }
         $pvcOwners = kc get pvc web-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences}'
         Assert-True ([string]::IsNullOrEmpty($pvcOwners)) 'retained PVC must not have an owner reference'
-        # A second volume claim: its own claim, mounted next to the first.
+        # A second storage entry: its own claim, mounted next to the first.
         Wait-Until -Description 'PVC web-cache Bound' -Condition { (kc get pvc web-cache -n $TestNs -o 'jsonpath={.status.phase}') -eq 'Bound' }
         $mounts = @($pods[0].spec.containers[0].volumeMounts | ForEach-Object { "$($_.name)=$($_.mountPath)" })
         Assert-True ($mounts -contains 'data=/data' -and $mounts -contains 'cache=/cache') "mounts: $($mounts -join ', ')"
@@ -255,7 +246,7 @@ try {
         }
         $wide = kc get sgl web -n $TestNs -o wide
         Assert-True ($wide[0] -match 'NODE' -and $wide[0] -match '\bIP\b') "-o wide headings: $($wide[0])"
-        foreach ($type in 'Ready', 'PodScheduled', 'StorageBound') {
+        foreach ($type in 'Ready', 'PodScheduled', 'StorageBound', 'ClaimOwnership') {
             Assert-True ([bool]($status.conditions | Where-Object { $_.type -eq $type -and $_.status -eq 'True' })) "condition $type is not True"
         }
         $events = kc get events -n $TestNs --field-selector 'involvedObject.kind=Singleton,involvedObject.name=web' -o 'jsonpath={.items[*].reason}'
@@ -339,7 +330,7 @@ try {
         $restartEvents = { (Get-Json @('get', 'events', '-n', $TestNs, '--field-selector', 'involvedObject.kind=Singleton,involvedObject.name=web,reason=PodRestarted')).items | Measure-Object -Property count -Sum | Select-Object -ExpandProperty Sum }
         $restartEventsBefore = [int](& $restartEvents)
         kc patch sgl web -n $TestNs --type=merge -p '{"spec":{"suspend":true}}' | Out-Host
-        # The CRD keeps the field (an old CRD would prune it and the pod would keep running).
+        # The CRD keeps the field (a CRD without it would prune it and the pod would keep running).
         $stored = kc get sgl web -n $TestNs -o 'jsonpath={.spec.suspend}'
         Assert-True ($stored -eq 'true') "spec.suspend was not stored: '$stored'"
         Wait-Until -Description 'pod gone and phase Suspended' -TimeoutSeconds 120 -Condition {
@@ -420,26 +411,25 @@ spec:
         kc delete pod bystander -n $TestNs --wait=false | Out-Null
     }
 
-    Invoke-Test 'validation: bad volume claims are rejected' {
-        $bad = (New-SingletonManifest -Name 'badsize') -replace 'storage: 64Mi', 'storage: 1.2.3Gi'
+    Invoke-Test 'validation: bad storage entries are rejected' {
+        $bad = (New-SingletonManifest -Name 'badsize') -replace 'size: 64Mi', 'size: 1.2.3Gi'
         $result = Invoke-AllowFailure { $bad | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0) "Singleton with storage 1.2.3Gi was accepted: $($result.Output)"
+        Assert-True ($result.ExitCode -ne 0) "Singleton with size 1.2.3Gi was accepted: $($result.Output)"
         $dup = (New-SingletonManifest -Name 'dupname' -ExtraVolume) -replace 'name: cache', 'name: data'
         $result = Invoke-AllowFailure { $dup | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'metadata.name') "two volume claims with one name were accepted: $($result.Output)"
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'Duplicate value') "two storage entries with one name were accepted: $($result.Output)"
+        $dupPath = (New-SingletonManifest -Name 'duppath' -ExtraVolume) -replace 'mountPath: /cache', 'mountPath: /data'
+        $result = Invoke-AllowFailure { $dupPath | kubectl --context $Context apply -f - }
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'own mountPath') "two storage entries with one mountPath were accepted: $($result.Output)"
         $mode = (New-SingletonManifest -Name 'badmode') -replace 'accessModes: \[ReadWriteOnce\]', 'accessModes: [ReadWriteSometimes]'
         $result = Invoke-AllowFailure { $mode | kubectl --context $Context apply -f - }
         Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'accessModes') "unknown access mode was accepted: $($result.Output)"
         $shared = New-SingletonManifest -Name 'dupclaim' -ExtraVolume -ClaimName 'dupclaim-cache'
         $result = Invoke-AllowFailure { $shared | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'same claim name') "two volume claims on one claim were accepted: $($result.Output)"
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'same claim name') "two storage entries on one claim were accepted: $($result.Output)"
         $clash = (New-SingletonManifest -Name 'clash') -replace '      containers:', "      volumes:`n        - name: data`n          emptyDir: {}`n      containers:"
         $result = Invoke-AllowFailure { $clash | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'adds that volume') "volume claim name matching a pod template volume was accepted: $($result.Output)"
-        # The field was renamed from volumeClaimTemplates; strict validation names the old one.
-        $old = (New-SingletonManifest -Name 'oldfield') -replace '  volumeClaims:', '  volumeClaimTemplates:'
-        $result = Invoke-AllowFailure { $old | kubectl --context $Context apply -f - }
-        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'unknown field "spec.volumeClaimTemplates"') "the old volumeClaimTemplates field was accepted: $($result.Output)"
+        Assert-True ($result.ExitCode -ne 0 -and "$($result.Output)" -match 'adds that volume') "storage entry name matching a pod template volume was accepted: $($result.Output)"
         # A claim cannot move straight from one Singleton to another (two pods on one volume);
         # adding and removing the label stay allowed.
         @"
@@ -464,6 +454,69 @@ spec:
         }
         finally {
             kc delete pvc relabel-me -n $TestNs --ignore-not-found --wait=false | Out-Null
+        }
+    }
+
+    Invoke-Test 'storage: an entry without accessModes gets a ReadWriteOncePod claim no second pod can mount' {
+        $manifest = (New-SingletonManifest -Name 'solo' -Grace 1) -replace '\r?\n      accessModes: \[ReadWriteOnce\]', ''
+        Assert-True ($manifest -notmatch 'accessModes') 'the manifest still sets accessModes'
+        try {
+            Apply $manifest
+            # Running with a ready pod means the claim bound: kind's local-path provisioner accepts
+            # ReadWriteOncePod. A provisioner that does not leaves the claim Pending (ClaimPending).
+            Wait-SingletonRunning 'solo'
+            $pvc = Get-Json @('get', 'pvc', 'solo-data', '-n', $TestNs)
+            $modes = @($pvc.spec.accessModes)
+            Assert-True ($modes.Count -eq 1 -and $modes[0] -eq 'ReadWriteOncePod') "claim access modes: $($modes -join ', ')"
+            Assert-True ($pvc.status.phase -eq 'Bound') "claim is '$($pvc.status.phase)'"
+            $owner = (Get-SingletonPods 'solo')[0]
+
+            # A pod outside the operator that mounts the claim: the scheduler must refuse it on
+            # every node, including the Singleton pod's own (ReadWriteOnce would allow that one).
+            Apply @"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: solo-intruder
+  namespace: $TestNs
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: main
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        requests: { cpu: 5m, memory: 8Mi }
+        limits: { memory: 32Mi }
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: solo-data
+"@
+            # VolumeRestrictions: "node has pod using PersistentVolumeClaim with the same name and
+            # ReadWriteOncePod access mode".
+            Wait-Until -Description 'second pod unschedulable because of ReadWriteOncePod' -TimeoutSeconds 60 -Condition {
+                $pod = Get-Json @('get', 'pod', 'solo-intruder', '-n', $TestNs)
+                $scheduled = $pod.status.conditions | Where-Object { $_.type -eq 'PodScheduled' }
+                $pod.status.phase -eq 'Pending' -and $scheduled.status -eq 'False' -and $scheduled.reason -eq 'Unschedulable' -and
+                    $scheduled.message -match 'ReadWriteOncePod'
+            }
+            # And it stays that way: the scheduler retries, and the Singleton's pod is untouched.
+            Start-Sleep -Seconds 10
+            $pod = Get-Json @('get', 'pod', 'solo-intruder', '-n', $TestNs)
+            Assert-True ($pod.status.phase -eq 'Pending' -and -not $pod.spec.nodeName) "second pod is '$($pod.status.phase)' on '$($pod.spec.nodeName)'"
+            $now = @(Get-SingletonPods 'solo')
+            Assert-True ($now.Count -eq 1 -and $now[0].metadata.uid -eq $owner.metadata.uid -and -not $now[0].metadata.deletionTimestamp) 'the Singleton pod was replaced or deleted'
+            Assert-True ((Get-Phase 'solo') -eq 'Running') "Singleton phase is $(Get-Phase 'solo')"
+        }
+        finally {
+            Invoke-AllowFailure { kubectl --context $Context delete pod solo-intruder -n $TestNs --ignore-not-found --wait=false } | Out-Null
+            Invoke-AllowFailure { kubectl --context $Context delete sgl solo -n $TestNs --ignore-not-found --wait=true --timeout=120s } | Out-Null
+            # The entry has retainOnDelete: true, so the claim outlives the Singleton.
+            Invoke-AllowFailure { kubectl --context $Context delete pvc solo-data -n $TestNs --ignore-not-found --wait=false } | Out-Null
         }
     }
 
@@ -582,29 +635,29 @@ spec:
         kc rollout status deploy/$Release -n $OperatorNs --timeout=120s | Out-Host
     }
 
-    Invoke-Test 'delete Singleton: pod removed, PVC retained (whenDeleted: Retain)' {
+    Invoke-Test 'delete Singleton: pod removed, PVC retained (retainOnDelete: true)' {
         kc delete sgl web -n $TestNs --wait=true | Out-Host
         Wait-Until -Description 'pod web gone' -TimeoutSeconds 120 -Condition { (Get-SingletonPods 'web').Count -eq 0 }
         $pvc = kc get pvc web-data -n $TestNs -o 'jsonpath={.metadata.name}'
         Assert-True ($pvc -eq 'web-data') 'retained PVC was deleted'
     }
 
-    Invoke-Test 'delete Singleton: PVC removed with whenDeleted: Delete' {
+    Invoke-Test 'delete Singleton: PVC removed with retainOnDelete: false' {
         Apply (New-SingletonManifest -Name 'scratch' -Retain $false -Grace 1)
         Wait-SingletonRunning 'scratch'
         $owner = kc get pvc scratch-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences[0].kind}'
         Assert-True ($owner -eq 'Singleton') "PVC owner reference kind is '$owner'"
-        # Flipping whenDeleted releases and re-adopts the claim, without touching the pod.
+        # Flipping retainOnDelete releases and re-adopts the claim, without touching the pod.
         $podUid = (Get-SingletonPods 'scratch')[0].metadata.uid
-        kc patch sgl scratch -n $TestNs --type json -p '[{"op":"replace","path":"/spec/persistentVolumeClaimRetentionPolicy/whenDeleted","value":"Retain"}]' | Out-Null
+        kc patch sgl scratch -n $TestNs --type json -p '[{"op":"replace","path":"/spec/storage/0/retainOnDelete","value":true}]' | Out-Null
         Wait-Until -Description 'claim released' -Condition {
             [string]::IsNullOrEmpty((kc get pvc scratch-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences}'))
         }
-        kc patch sgl scratch -n $TestNs --type json -p '[{"op":"replace","path":"/spec/persistentVolumeClaimRetentionPolicy/whenDeleted","value":"Delete"}]' | Out-Null
+        kc patch sgl scratch -n $TestNs --type json -p '[{"op":"replace","path":"/spec/storage/0/retainOnDelete","value":false}]' | Out-Null
         Wait-Until -Description 'claim adopted again' -Condition {
             (kc get pvc scratch-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences[0].kind}') -eq 'Singleton'
         }
-        Assert-True ((Get-SingletonPods 'scratch')[0].metadata.uid -eq $podUid) 'whenDeleted flip restarted the pod'
+        Assert-True ((Get-SingletonPods 'scratch')[0].metadata.uid -eq $podUid) 'retainOnDelete flip restarted the pod'
         kc delete sgl scratch -n $TestNs --wait=true | Out-Host
         Wait-Until -Description 'pod and PVC garbage-collected' -TimeoutSeconds 120 -Condition {
             $claims = @((Get-Json @('get', 'pvc', '-n', $TestNs)).items | ForEach-Object { $_.metadata.name })
@@ -612,30 +665,31 @@ spec:
         }
     }
 
-    Invoke-Test 'retain: a claim left behind by a renamed volume claim is released too' {
+    Invoke-Test 'retain: a claim left behind by a renamed storage entry is released and kept' {
         Apply (New-SingletonManifest -Name 'renamed' -Retain $false -Grace 1)
         Wait-SingletonRunning 'renamed'
-        $rename = '[{"op":"replace","path":"/spec/volumeClaims/0/metadata/name","value":"state"},' +
-            '{"op":"replace","path":"/spec/template/spec/containers/0/volumeMounts/0/name","value":"state"}]'
-        kc patch sgl renamed -n $TestNs --type json -p $rename | Out-Null
+        kc patch sgl renamed -n $TestNs --type json -p '[{"op":"replace","path":"/spec/storage/0/name","value":"state"}]' | Out-Null
         Wait-Until -Description 'pod recreated on renamed-state' -TimeoutSeconds 120 -Condition {
             $pods = Get-SingletonPods 'renamed'
             $pods.Count -eq 1 -and -not $pods[0].metadata.deletionTimestamp -and
                 ($pods[0].spec.volumes | Where-Object { $_.persistentVolumeClaim.claimName -eq 'renamed-state' }) -and
+                ($pods[0].spec.containers[0].volumeMounts | Where-Object { $_.name -eq 'state' -and $_.mountPath -eq '/data' }) -and
                 ($pods[0].status.conditions | Where-Object { $_.type -eq 'Ready' -and $_.status -eq 'True' })
         }
-        $owner = kc get pvc renamed-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences[0].kind}'
-        Assert-True ($owner -eq 'Singleton') "old claim owner reference kind is '$owner' before the flip"
-        kc patch sgl renamed -n $TestNs --type merge -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenDeleted":"Retain"}}}' | Out-Null
-        Wait-Until -Description 'both claims released' -Condition {
+        # The entry that asked for deletion is gone: the old claim is released; the new one,
+        # still retainOnDelete: false, is owned.
+        Wait-Until -Description 'old claim released, new claim owned' -Condition {
             [string]::IsNullOrEmpty((kc get pvc renamed-data -n $TestNs -o 'jsonpath={.metadata.ownerReferences}')) -and
-                [string]::IsNullOrEmpty((kc get pvc renamed-state -n $TestNs -o 'jsonpath={.metadata.ownerReferences}'))
+                (kc get pvc renamed-state -n $TestNs -o 'jsonpath={.metadata.ownerReferences[0].kind}') -eq 'Singleton'
         }
         kc delete sgl renamed -n $TestNs --wait=true | Out-Host
-        Wait-Until -Description 'pod renamed gone' -TimeoutSeconds 120 -Condition { (Get-SingletonPods 'renamed').Count -eq 0 }
+        Wait-Until -Description 'pod and renamed-state garbage-collected' -TimeoutSeconds 120 -Condition {
+            $claims = @((Get-Json @('get', 'pvc', '-n', $TestNs)).items | ForEach-Object { $_.metadata.name })
+            (Get-SingletonPods 'renamed').Count -eq 0 -and $claims -notcontains 'renamed-state'
+        }
         $claims = @((Get-Json @('get', 'pvc', '-n', $TestNs)).items | ForEach-Object { $_.metadata.name })
-        Assert-True ($claims -contains 'renamed-data' -and $claims -contains 'renamed-state') "claims after delete: $($claims -join ', ')"
-        kc delete pvc renamed-data renamed-state -n $TestNs --wait=false | Out-Null
+        Assert-True ($claims -contains 'renamed-data') "claims after delete: $($claims -join ', ')"
+        kc delete pvc renamed-data -n $TestNs --wait=false | Out-Null
     }
 
     Invoke-Test 'orphan delete: pod survives and is detached by the garbage collector' {
@@ -770,6 +824,48 @@ $podSpec
                 Invoke-AllowFailure { kubectl --context $Context delete sgl roamer anchor -n $TestNs --wait=true --timeout=120s } | Out-Null
             }
         }
+    }
+
+    Invoke-Test 'helm: a second install is refused, an upgrade of the existing release is not' {
+        # Another release name in another namespace: the chart's install-time guard must refuse it
+        # while rendering, before anything is created. Helm alone would also refuse it (the fixed
+        # cluster-scoped names belong to the first release), but with a different message, so the
+        # message proves the guard ran.
+        $second = "$Release-second"
+        $secondArgs = @(
+            'install', $second, $ChartDir, '--kube-context', $Context, '-n', $TestNs,
+            '--set', "image.repository=$Image", '--set', "image.tag=$Tag", '--set', 'image.pullPolicy=Never',
+            '--timeout', '60s')
+        try {
+            $result = Invoke-AllowFailure { helm @secondArgs }
+            Assert-True ($result.ExitCode -ne 0) "second install succeeded: $($result.Output)"
+            Assert-True ($result.Output -match 'singleton-operator is already installed in this cluster') "second install failed for another reason: $($result.Output)"
+            Assert-True ($result.Output -match "belongs to Helm release $([regex]::Escape($Release)) in namespace $([regex]::Escape($OperatorNs))") "message does not name the existing release: $($result.Output)"
+            # helm status finds a release record in any state (Helm 3 and 4; `helm list --all` is gone in Helm 4).
+            $record = Invoke-AllowFailure { helm --kube-context $Context status $second -n $TestNs }
+            Assert-True ($record.ExitCode -ne 0) "a release record was left behind: $($record.Output)"
+        }
+        finally {
+            # If the guard let it through, remove the second release and re-apply the first, whose
+            # cluster-scoped objects (fixed names) the second may have taken over or deleted. The
+            # CRD survives either way (helm.sh/resource-policy: keep).
+            $leftover = Invoke-AllowFailure { helm --kube-context $Context status $second -n $TestNs }
+            if ($leftover.ExitCode -eq 0) {
+                Invoke-AllowFailure { helm --kube-context $Context uninstall $second -n $TestNs --wait --timeout 120s } | Out-Null
+                # Logged, not thrown, so a failed re-apply does not hide why the test failed.
+                $reapply = Invoke-AllowFailure { helm @installArgs }
+                if ($reapply.ExitCode -ne 0) { Write-Warning "Re-applying release $Release failed: $($reapply.Output)" }
+            }
+        }
+
+        # Plain upgrade (no --install) of the existing release: IsInstall is false, so the guard is
+        # skipped and the release's own objects do not count as another install.
+        $revision = [int](helm --kube-context $Context status $Release -n $OperatorNs -o json | ConvertFrom-Json).version
+        $upgradeArgs = @('upgrade', $Release, $ChartDir) + $installArgs[4..($installArgs.Count - 1)]
+        helm @upgradeArgs | Out-Host
+        $after = [int](helm --kube-context $Context status $Release -n $OperatorNs -o json | ConvertFrom-Json).version
+        Assert-True ($after -eq $revision + 1) "release revision $revision -> $after"
+        kc rollout status deploy/$Release -n $OperatorNs --timeout=120s | Out-Host
     }
 
     Invoke-Test 'helm upgrade applies a CRD change' {
