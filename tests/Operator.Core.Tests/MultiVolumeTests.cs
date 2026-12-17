@@ -11,14 +11,14 @@ public sealed class MultiVolumeTests
 {
     private static V1Singleton TwoVolumes(bool retain = true) => Singleton(s =>
     {
-        AddVolume(s, VolumeClaim("data", "2Gi"), "/data");
-        AddVolume(s, VolumeClaim("cache", "1Gi", storageClassName: "fast"), "/cache");
+        AddVolume(s, StorageEntry("data", "2Gi"), "/data");
+        AddVolume(s, StorageEntry("cache", "1Gi", storageClassName: "fast"), "/cache");
         SetRetain(s, retain);
     });
 
     private static ObservedClaim Observe(V1Singleton s, int index, string? phase)
     {
-        var volume = s.Spec.VolumeClaims![index];
+        var volume = s.Spec.Storage![index];
         var claim = phase is null ? null : PvcBuilder.Build(s, volume);
         if (claim is not null)
         {
@@ -48,19 +48,14 @@ public sealed class MultiVolumeTests
     }
 
     [Fact]
-    public void The_pod_gets_a_volume_per_volume_claim_and_keeps_the_templates_mounts()
+    public void The_pod_gets_a_volume_per_storage_entry()
     {
         var s = TwoVolumes();
-        s.Spec.Template.Spec.InitContainers = [new() { Name = "init", Image = "busybox" }];
-
         var pod = PodBuilder.Build(s);
 
         pod.Spec.Volumes.Should().HaveCount(2)
             .And.Contain(v => v.Name == "data" && v.PersistentVolumeClaim.ClaimName == "kuma-data")
             .And.Contain(v => v.Name == "cache" && v.PersistentVolumeClaim.ClaimName == "kuma-cache");
-        pod.Spec.Containers[0].VolumeMounts.Select(m => (m.Name, m.MountPath)).Should().Equal(("data", "/data"), ("cache", "/cache"));
-        // As in a StatefulSet, only the template's own volumeMounts mount a claim.
-        pod.Spec.InitContainers[0].VolumeMounts.Should().BeNullOrEmpty();
     }
 
     [Fact]
@@ -68,7 +63,7 @@ public sealed class MultiVolumeTests
     {
         var s = TwoVolumes();
         var reordered = TwoVolumes();
-        reordered.Spec.VolumeClaims = [.. reordered.Spec.VolumeClaims!.Reverse()];
+        reordered.Spec.Storage = [.. reordered.Spec.Storage!.Reverse()];
 
         PodBuilder.TemplateHash(reordered).Should().Be(PodBuilder.TemplateHash(s));
     }
@@ -78,7 +73,7 @@ public sealed class MultiVolumeTests
     {
         var one = WithStorage();
         var two = WithStorage();
-        two.Spec.VolumeClaims!.Add(VolumeClaim("cache", "1Gi"));
+        two.Spec.Storage!.Add(StorageEntry("cache", "1Gi"));
 
         PodBuilder.TemplateHash(two).Should().NotBe(PodBuilder.TemplateHash(one));
     }
@@ -91,14 +86,14 @@ public sealed class MultiVolumeTests
         foreign.State.Value.Should().BeOfType<PvcBound>();
         var claim = ((PvcBound)foreign.State.Value!).Claim;
         claim.Metadata.Labels.Clear();
-        var observed = SingletonReconciler.ObservePvc(s, s.Spec.VolumeClaims![1], claim);
+        var observed = SingletonReconciler.ObservePvc(s, s.Spec.Storage![1], claim);
 
         Decide(s, new NoPod(), [Observe(s, 0, "Bound"), observed]).Value
             .Should().Be(new Wait(WaitReason.NameConflict, SingletonReconciler.RequeueBlocked));
     }
 
     [Fact]
-    public void Ownership_follows_the_policy_for_every_claim()
+    public void Ownership_follows_retain_on_delete_for_every_claim()
     {
         var s = TwoVolumes(retain: true);
         IReadOnlyList<ObservedClaim> unowned = [Observe(s, 0, "Bound"), Observe(s, 1, "Bound")];
@@ -138,7 +133,7 @@ public sealed class MultiVolumeTests
     public void Hash_with_two_volumes_is_pinned()
     {
         // Pins the array form and the sort by name of the storage part of the hash.
-        PodBuilder.TemplateHash(TwoVolumes()).Should().Be("ccdf2e456b40f6053370");
+        PodBuilder.TemplateHash(TwoVolumes()).Should().Be("513c34aba4646b790698");
     }
 
     [Fact]
@@ -148,7 +143,7 @@ public sealed class MultiVolumeTests
         var first = Observe(s, 0, "Bound");
         var claim = ((PvcBound)first.State.Value!).Claim;
         claim.Metadata.Labels.Clear();
-        var foreign = SingletonReconciler.ObservePvc(s, s.Spec.VolumeClaims![0], claim);
+        var foreign = SingletonReconciler.ObservePvc(s, s.Spec.Storage![0], claim);
 
         Decide(s, new PodRunning(OwnedPod(s)), [foreign, Observe(s, 1, null)]).Value
             .Should().BeOfType<CreatePvc>().Which.Claim.Metadata.Name.Should().Be("kuma-cache");
@@ -161,7 +156,7 @@ public sealed class MultiVolumeTests
         var second = Observe(s, 1, "Bound");
         var claim = ((PvcBound)second.State.Value!).Claim;
         claim.Metadata.DeletionTimestamp = Now;
-        var terminating = SingletonReconciler.ObservePvc(s, s.Spec.VolumeClaims![1], claim);
+        var terminating = SingletonReconciler.ObservePvc(s, s.Spec.Storage![1], claim);
 
         Decide(s, new NoPod(), [Observe(s, 0, "Bound"), terminating]).Value
             .Should().Be(new Wait(WaitReason.PvcTerminating, SingletonReconciler.RequeueTerminating));
@@ -172,8 +167,8 @@ public sealed class MultiVolumeTests
     {
         var s = TwoVolumes();
         IReadOnlyList<ObservedClaim> claims = [Observe(s, 0, "Bound"), Observe(s, 1, "Bound")];
-        s.Spec.VolumeClaims![0].Spec.Resources.Requests.Storage = "20Gi";
-        s.Spec.VolumeClaims[1].Spec.Resources.Requests.Storage = "10Gi";
+        s.Spec.Storage![0].Size = "20Gi";
+        s.Spec.Storage[1].Size = "10Gi";
 
         var bound = Compute(s, SingletonReconciler.ObservePod(s, OwnedPod(s)), claims, new UpdateStatus(), Now)
             .Conditions.Single(c => c.Type == Conditions.StorageBound);
@@ -186,7 +181,7 @@ public sealed class MultiVolumeTests
     public void Two_volume_claims_on_one_claim_name_are_refused_and_reported()
     {
         var s = TwoVolumes();
-        s.Spec.VolumeClaims![1].ClaimName = "kuma-data";
+        s.Spec.Storage![1].ClaimName = "kuma-data";
 
         SingletonReconciler.HasDuplicateClaimNames(s).Should().BeTrue();
         var action = Decide(s, new NoPod(), [Observe(s, 0, null), Observe(s, 1, null)]);
@@ -201,16 +196,16 @@ public sealed class MultiVolumeTests
     public void Distinct_claim_names_are_not_duplicates()
     {
         var s = TwoVolumes();
-        s.Spec.VolumeClaims![1].ClaimName = "data-kuma-0";
+        s.Spec.Storage![1].ClaimName = "data-kuma-0";
 
         SingletonReconciler.HasDuplicateClaimNames(s).Should().BeFalse();
     }
 
     [Fact]
-    public void Retain_releases_owned_claims_no_volume_claim_refers_to()
+    public void Owned_claims_no_storage_entry_refers_to_are_released()
     {
         var s = WithStorage(retain: false);
-        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+        var stale = PvcBuilder.Build(s, StorageEntry("old", "1Gi", retainOnDelete: false));
         SetRetain(s, retain: true);
         IReadOnlyList<ObservedClaim> claims = [ObservePvc(s, Claim(s))];
         claims[0].State.Value.Should().BeOfType<PvcBound>();
@@ -220,22 +215,45 @@ public sealed class MultiVolumeTests
     }
 
     [Fact]
-    public void Delete_leaves_unreferenced_claims_alone()
+    public void Unreferenced_claims_are_released_even_when_every_entry_deletes_its_claim()
     {
+        // The entry that asked for deletion is gone, and retainOnDelete defaults to true: the claim
+        // must not disappear with the Singleton because of a setting nobody can see any more.
         var s = WithStorage(retain: false);
-        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
-        var released = PvcBuilder.Build(s, VolumeClaim("older", "1Gi"));
+        var stale = PvcBuilder.Build(s, StorageEntry("old", "1Gi", retainOnDelete: false));
+        var released = PvcBuilder.Build(s, StorageEntry("older", "1Gi", retainOnDelete: false));
         released.Metadata.OwnerReferences = null;
 
-        SingletonReconciler.Decide(s, new NoPod(), [ObservePvc(s, Claim(s))], [stale, released], new NodeNotChecked(), NodeLossRecoveryPolicy.Default, Now).Value
-            .Should().BeOfType<CreatePod>();
+        SingletonReconciler.Decide(s, new PodRunning(OwnedPod(s)), [ObservePvc(s, Claim(s))], [released, stale], new NodeNotChecked(), NodeLossRecoveryPolicy.Default, Now).Value
+            .Should().BeOfType<SetPvcOwnership>().Which.Should().Match<SetPvcOwnership>(o => o.Claim.Metadata.Name == "kuma-old" && !o.Owned);
+    }
+
+    [Fact]
+    public void Each_claim_follows_its_own_entry()
+    {
+        var s = TwoVolumes(retain: true);
+        s.Spec.Storage![1].RetainOnDelete = false;
+        var data = Observe(s, 0, "Bound");
+        var cache = Observe(s, 1, "Bound");
+
+        PvcBuilder.Build(s, s.Spec.Storage[0]).Metadata.OwnerReferences.Should().BeNull();
+        PvcBuilder.Build(s, s.Spec.Storage[1]).Metadata.OwnerReferences.Should().ContainSingle(o => o.Uid == Uid);
+        Decide(s, new PodRunning(OwnedPod(s)), [data, cache]).Value.Should().BeOfType<UpdateStatus>("each claim already matches its own entry");
+
+        // Swap the settings: both claims are now out of step, and each moves its own way.
+        s.Spec.Storage[0].RetainOnDelete = false;
+        s.Spec.Storage[1].RetainOnDelete = null;
+        Decide(s, new PodRunning(OwnedPod(s)), [data, cache]).Value.Should().BeOfType<SetPvcOwnership>()
+            .Which.Should().Match<SetPvcOwnership>(o => o.Claim.Metadata.Name == "kuma-data" && o.Owned);
+        Decide(s, new PodRunning(OwnedPod(s)), [Observe(s, 0, "Bound"), cache]).Value.Should().BeOfType<SetPvcOwnership>()
+            .Which.Should().Match<SetPvcOwnership>(o => o.Claim.Metadata.Name == "kuma-cache" && !o.Owned);
     }
 
     [Fact]
     public void Releasing_unreferenced_claims_never_holds_up_the_pod()
     {
         var s = WithStorage(retain: false);
-        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+        var stale = PvcBuilder.Build(s, StorageEntry("old", "1Gi", retainOnDelete: false));
         SetRetain(s, retain: true);
 
         SingletonReconciler.Decide(s, new NoPod(), [ObservePvc(s, Claim(s))], [stale], new NodeNotChecked(), NodeLossRecoveryPolicy.Default, Now).Value
@@ -247,14 +265,15 @@ public sealed class MultiVolumeTests
     [InlineData("foreign claim")]
     [InlineData("back-off")]
     [InlineData("claim in use")]
-    public void Retain_releases_unreferenced_claims_whatever_the_pod_is_waiting_for(string waitingFor)
+    [InlineData("claim users unknown")]
+    public void Unreferenced_claims_are_released_whatever_the_pod_is_waiting_for(string waitingFor)
     {
         var s = WithStorage(retain: false);
-        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+        var stale = PvcBuilder.Build(s, StorageEntry("old", "1Gi", retainOnDelete: false));
         SetRetain(s, retain: true);
         var claim = Claim(s);
         PodState pod = new NoPod();
-        IReadOnlyList<V1Pod> pods = [];
+        PodsObservation pods = new PodsListed([]);
         switch (waitingFor)
         {
             case "terminating pod":
@@ -264,12 +283,15 @@ public sealed class MultiVolumeTests
                 claim.Metadata.Labels.Clear();
                 break;
             case "back-off":
-                s.Status = new V1SingletonStatus { PodName = Name, BackoffUntil = Now.AddMinutes(1), ConsecutiveFailures = 3 };
+                s.Status = new V1SingletonStatus { PodName = Name, BackoffUntil = Now.AddMinutes(1), BackoffTemplateHash = PodBuilder.TemplateHash(s), ConsecutiveFailures = 3 };
                 break;
             case "claim in use":
                 var user = OwnedPod(s);
                 user.Metadata.Name = "other";
-                pods = [user];
+                pods = new PodsListed([user]);
+                break;
+            case "claim users unknown":
+                pods = new PodsUnknown("HTTP 429: too many requests");
                 break;
         }
 
@@ -278,13 +300,13 @@ public sealed class MultiVolumeTests
     }
 
     [Fact]
-    public void Retain_releases_unreferenced_claims_while_a_lost_node_is_waited_on()
+    public void Unreferenced_claims_are_released_while_a_lost_node_is_waited_on()
     {
         var s = WithStorage(retain: false);
-        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+        var stale = PvcBuilder.Build(s, StorageEntry("old", "1Gi", retainOnDelete: false));
         SetRetain(s, retain: true);
 
-        SingletonReconciler.Decide(s, new PodRunning(OwnedPod(s, ready: false)), [ObservePvc(s, Claim(s))], [stale], new NodeLost("node-a", Now.AddHours(-1)), NodeLossRecoveryPolicy.Default, Now).Value
+        SingletonReconciler.Decide(s, new PodRunning(OwnedPod(s, ready: false)), [ObservePvc(s, Claim(s))], [stale], new NodeLost("node-a", Now.AddHours(-1), Now.AddHours(-1)), NodeLossRecoveryPolicy.Default, Now).Value
             .Should().BeOfType<SetPvcOwnership>();
     }
 
@@ -292,7 +314,7 @@ public sealed class MultiVolumeTests
     public void Terminating_unreferenced_claims_are_skipped()
     {
         var s = WithStorage(retain: false);
-        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+        var stale = PvcBuilder.Build(s, StorageEntry("old", "1Gi", retainOnDelete: false));
         stale.Metadata.DeletionTimestamp = Now;
         SetRetain(s, retain: true);
 
@@ -311,73 +333,57 @@ public sealed class MultiVolumeTests
             .Should().BeOfType<SetPvcOwnership>().Which.Owned.Should().BeFalse();
     }
 
-    private static V1Singleton Legacy(bool? retainData = null, bool? retainCache = null) => Singleton(s =>
-    {
-        s.Spec.Template.Spec.InitContainers = [new() { Name = "init", Image = "busybox" }];
-        s.Spec.LegacyStorage =
-        [
-            new V1SingletonLegacyVolume { Name = "data", Size = "2Gi", MountPath = "/app/data", StorageClassName = "fast", RetainOnDelete = retainData },
-            new V1SingletonLegacyVolume { Name = "cache", Size = "1Gi", MountPath = "/cache", RetainOnDelete = retainCache },
-        ];
-    });
-
     [Fact]
-    public void Removed_storage_field_is_translated_into_the_same_claims_and_mounts()
+    public void Every_entry_is_mounted_into_every_container_and_init_container()
     {
-        var legacy = Legacy();
-        var effective = LegacyStorage.Effective(legacy);
+        var s = TwoVolumes();
+        s.Spec.Template.Spec.InitContainers = [new() { Name = "init", Image = "busybox" }];
+        s.Spec.Template.Spec.Containers.Add(new V1Container { Name = "sidecar", Image = "busybox" });
 
-        PodBuilder.Volumes(effective).Select(v => PvcBuilder.ClaimName(Name, v)).Should().Equal("kuma-data", "kuma-cache");
-        PvcBuilder.Build(effective, PodBuilder.Volumes(effective)[0]).Spec.StorageClassName.Should().Be("fast");
-        var pod = PodBuilder.Build(effective);
+        var pod = PodBuilder.Build(s);
+
         foreach (var c in pod.Spec.Containers.Concat(pod.Spec.InitContainers))
         {
-            c.VolumeMounts.Select(m => (m.Name, m.MountPath)).Should().Equal(("data", "/app/data"), ("cache", "/cache"));
+            c.VolumeMounts.Select(m => (m.Name, m.MountPath)).Should().Equal(("data", "/data"), ("cache", "/cache"));
         }
-
-        legacy.Spec.VolumeClaims.Should().BeNull("the stored object is not changed");
-        LegacyStorage.Effective(effective).Should().BeEquivalentTo(effective, "translating twice changes nothing");
     }
 
     [Fact]
-    public void A_legacy_singleton_without_a_pod_gets_one_with_its_volumes()
+    public void A_singleton_without_a_pod_gets_one_with_its_volumes()
     {
-        var effective = LegacyStorage.Effective(Legacy());
-        IReadOnlyList<ObservedClaim> claims = [.. PodBuilder.Volumes(effective).Select(v =>
-        {
-            var c = PvcBuilder.Build(effective, v);
-            c.Status = new() { Phase = "Bound" };
-            return SingletonReconciler.ObservePvc(effective, v, c);
-        })];
+        var s = TwoVolumes();
+        IReadOnlyList<ObservedClaim> claims = [Observe(s, 0, "Bound"), Observe(s, 1, "Bound")];
 
-        Decide(effective, new NoPod(), claims).Value.Should().BeOfType<CreatePod>()
+        Decide(s, new NoPod(), claims).Value.Should().BeOfType<CreatePod>()
             .Which.Pod.Spec.Volumes.Should().HaveCount(2);
-    }
-
-    [Theory]
-    [InlineData(null, null, true)]
-    [InlineData(false, true, true)]
-    [InlineData(false, false, false)]
-    public void Legacy_retention_is_delete_only_when_every_entry_asked_for_it(bool? data, bool? cache, bool retained)
-    {
-        PvcBuilder.RetainOnDelete(LegacyStorage.Effective(Legacy(data, cache))).Should().Be(retained);
-    }
-
-    [Fact]
-    public void Without_the_removed_field_the_singleton_is_used_as_is()
-    {
-        var s = WithStorage();
-        LegacyStorage.Effective(s).Should().BeSameAs(s);
     }
 
     [Fact]
     public void Duplicate_claim_names_are_reported_on_storage_bound_too()
     {
         var s = TwoVolumes();
-        s.Spec.VolumeClaims![1].ClaimName = "kuma-data";
+        s.Spec.Storage![1].ClaimName = "kuma-data";
         var action = Decide(s, new NoPod(), [Observe(s, 0, null), Observe(s, 1, null)]);
 
         Compute(s, new NoPod(), [Observe(s, 0, null), Observe(s, 1, null)], action, Now)
             .Conditions.Single(c => c.Type == Conditions.StorageBound).Reason.Should().Be("DuplicateClaimName");
+    }
+
+    [Fact]
+    public void Duplicate_claim_names_disagreeing_on_retention_do_not_report_claim_ownership_updating()
+    {
+        // Only one entry sets claimName, so the CRD's unique-claimName rule does not catch it;
+        // without the admission policy the two entries share kuma-data and disagree on retention.
+        var s = TwoVolumes();
+        s.Spec.Storage![1].ClaimName = "kuma-data";
+        s.Spec.Storage[1].RetainOnDelete = false;
+        IReadOnlyList<ObservedClaim> claims = [Observe(s, 0, "Bound"), Observe(s, 1, "Bound")];
+        var action = Decide(s, new NoPod(), claims);
+        action.Value.Should().Be(new Wait(WaitReason.DuplicateClaimName, SingletonReconciler.RequeueBlocked));
+
+        var ownership = Compute(s, new NoPod(), claims, action, Now).Conditions.Single(c => c.Type == Conditions.ClaimOwnership);
+
+        ownership.Status.Should().Be("False");
+        ownership.Reason.Should().Be("DuplicateClaimName");
     }
 }

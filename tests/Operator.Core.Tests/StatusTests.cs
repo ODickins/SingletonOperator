@@ -130,8 +130,44 @@ public sealed class StatusTests
     {
         var status = StatusCalculator.Rejected(Singleton(), "boom", T0);
 
-        status.Conditions.Select(c => c.Type).Should().BeEquivalentTo([Conditions.Ready, Conditions.PodScheduled, Conditions.StorageBound]);
+        status.Conditions.Select(c => c.Type).Should().BeEquivalentTo([Conditions.Ready, Conditions.PodScheduled, Conditions.StorageBound, Conditions.ClaimOwnership]);
         status.Conditions.Where(c => c.Type != Conditions.Ready).Should().OnlyContain(c => c.Status == "Unknown");
+    }
+
+    [Fact]
+    public void A_refused_read_reports_forbidden_and_keeps_everything_it_could_not_observe()
+    {
+        var s = Singleton();
+        var running = Compute(s, SingletonReconciler.ObservePod(s, OwnedPod(s)), NoStorage, new UpdateStatus(), T0);
+        running.RestartCount = 4;
+        running.LastRestartTime = T0;
+        running.ConsecutiveFailures = 2;
+        running.BackoffUntil = T0.AddSeconds(20);
+        running.BackoffTemplateHash = "abc";
+        s.Status = running;
+
+        var status = StatusCalculator.Forbidden(s, "may not get pods kuma", T1);
+
+        status.Phase.Should().Be(Phases.Failed);
+        status.Conditions.Should().ContainSingle(c => c.Type == Conditions.Ready)
+            .Which.Should().Match<k8s.Models.V1Condition>(c => c.Status == "False" && c.Reason == "Forbidden" && c.Message == "may not get pods kuma" && c.LastTransitionTime == T1);
+        // Nothing was observed: the pod is not known to be gone, so where it last ran stays.
+        status.Should().BeEquivalentTo(running, o => o.Excluding(x => x.Phase).Excluding(x => x.Conditions));
+        status.Conditions.Where(c => c.Type != Conditions.Ready).Should().BeEquivalentTo(running.Conditions.Where(c => c.Type != Conditions.Ready));
+    }
+
+    [Fact]
+    public void A_repeated_refusal_with_the_same_message_is_equivalent_so_status_is_not_rewritten()
+    {
+        var s = Singleton();
+        s.Status = StatusCalculator.Forbidden(s, "may not get pods kuma", T0);
+
+        var again = StatusCalculator.Forbidden(s, "may not get pods kuma", T1);
+        var changed = StatusCalculator.Forbidden(s, "may not get persistentvolumeclaims kuma-data", T1);
+
+        StatusCalculator.Equivalent(s.Status, again).Should().BeTrue();
+        again.Conditions.Single(c => c.Type == Conditions.Ready).LastTransitionTime.Should().Be(T0);
+        StatusCalculator.Equivalent(s.Status, changed).Should().BeFalse();
     }
 
     [Fact]

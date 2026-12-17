@@ -4,7 +4,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "singleton-operator.fullname" . }}-edit
+  name: {{ include "singleton-operator.clusterName" . }}-edit
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
     rbac.authorization.k8s.io/aggregate-to-admin: "true"
@@ -20,7 +20,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "singleton-operator.fullname" . }}-view
+  name: {{ include "singleton-operator.clusterName" . }}-view
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
     rbac.authorization.k8s.io/aggregate-to-view: "true"

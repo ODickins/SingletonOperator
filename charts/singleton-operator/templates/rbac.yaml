@@ -5,7 +5,9 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "singleton-operator.fullname" . }}
+  # Cluster-scoped objects use one fixed name for every release (one install per cluster; see
+  # singleton-operator.clusterName in _helpers.tpl).
+  name: {{ include "singleton-operator.clusterName" . }}
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
 rules:
@@ -15,19 +17,23 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "singleton-operator.fullname" . }}
+  name: {{ include "singleton-operator.clusterName" . }}
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "singleton-operator.fullname" . }}
+  name: {{ include "singleton-operator.clusterName" . }}
 subjects:
   - kind: ServiceAccount
     name: {{ include "singleton-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
-# Leader election: a Lease in the release namespace only.
+# Leader election: the operator's own Lease in the release namespace, nothing else. The client's
+# LeaseLock only reads the Lease by name, creates it when it is missing and replaces it to acquire
+# or renew; it never lists, watches or patches. create cannot be limited by resourceNames (the
+# name is not in the request URL), so it is a rule of its own: it lets the operator create a Lease
+# that does not exist yet, but not read or change anyone else's.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -38,7 +44,11 @@ metadata:
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: [{{ include "singleton-operator.leaseName" . | quote }}]
+    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

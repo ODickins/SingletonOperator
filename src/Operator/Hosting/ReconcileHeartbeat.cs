@@ -34,59 +34,67 @@ public sealed partial class ReconcileLivenessMonitor(
     private static readonly TimeSpan CheckEvery = TimeSpan.FromMinutes(1);
 
     private volatile bool _healthy = true;
+    private DateTimeOffset? _leaderSince;
 
     public bool IsHealthy => _healthy;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var elector = services.GetService<LeaderElector>();
-        DateTimeOffset? leaderSince = null;
         using var timer = new PeriodicTimer(CheckEvery, clock);
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
-            var now = clock.GetUtcNow();
-            var leading = elector?.IsLeader() ?? true;
-            leaderSince = leading ? leaderSince ?? now : null;
+            await CheckAsync(stoppingToken);
+        }
+    }
 
-            if (!leading || now - leaderSince < StallAfter || now - heartbeat.LastBeat < StallAfter)
-            {
-                _healthy = true;
-                continue;
-            }
+    /// <summary>
+    /// One liveness check, run every <see cref="CheckEvery"/>. Separate from the timer loop so the
+    /// unit tests can drive the checks one by one with a fake clock.
+    /// </summary>
+    internal async Task CheckAsync(CancellationToken stoppingToken)
+    {
+        var now = clock.GetUtcNow();
+        var leading = services.GetService<LeaderElector>()?.IsLeader() ?? true;
+        _leaderSince = leading ? _leaderSince ?? now : null;
 
-            try
+        if (!leading || now - _leaderSince < StallAfter || now - heartbeat.LastBeat < StallAfter)
+        {
+            _healthy = true;
+            return;
+        }
+
+        try
+        {
+            // Only live Singletons count: one being deleted (e.g. foreground deletion blocked by a
+            // pod on a lost node) goes down KubeOps' finalizer path, not ReconcileAsync.
+            var hasSingletons = false;
+            string? next = null;
+            do
             {
-                // Only live Singletons count: one being deleted (e.g. foreground deletion blocked by a
-                // pod on a lost node) goes down KubeOps' finalizer path, not ReconcileAsync.
-                var hasSingletons = false;
-                string? next = null;
-                do
+                var page = await client.ApiClient.CustomObjects.ListClusterCustomObjectAsync(
+                    SingletonConstants.Group, SingletonConstants.Version, SingletonConstants.Plural,
+                    continueParameter: next, limit: 200, cancellationToken: stoppingToken);
+                if (page is not System.Text.Json.JsonElement json)
                 {
-                    var page = await client.ApiClient.CustomObjects.ListClusterCustomObjectAsync(
-                        SingletonConstants.Group, SingletonConstants.Version, SingletonConstants.Plural,
-                        continueParameter: next, limit: 200, cancellationToken: stoppingToken);
-                    if (page is not System.Text.Json.JsonElement json)
-                    {
-                        break;
-                    }
-
-                    hasSingletons = json.TryGetProperty("items", out var items)
-                        && items.EnumerateArray().Any(i => !(i.TryGetProperty("metadata", out var m) && m.TryGetProperty("deletionTimestamp", out _)));
-                    next = json.TryGetProperty("metadata", out var listMeta) && listMeta.TryGetProperty("continue", out var c) ? c.GetString() : null;
+                    break;
                 }
-                while (!hasSingletons && !string.IsNullOrEmpty(next));
 
-                _healthy = !hasSingletons;
-                if (!_healthy)
-                {
-                    LogStalled(heartbeat.LastBeat);
-                }
+                hasSingletons = json.TryGetProperty("items", out var items)
+                    && items.EnumerateArray().Any(i => !(i.TryGetProperty("metadata", out var m) && m.TryGetProperty("deletionTimestamp", out _)));
+                next = json.TryGetProperty("metadata", out var listMeta) && listMeta.TryGetProperty("continue", out var c) ? c.GetString() : null;
             }
-            catch (Exception e) when (e is not OperationCanceledException)
+            while (!hasSingletons && !string.IsNullOrEmpty(next));
+
+            _healthy = !hasSingletons;
+            if (!_healthy)
             {
-                // Cannot tell; do not restart the operator because the API server is unreachable.
-                _healthy = true;
+                LogStalled(heartbeat.LastBeat);
             }
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // Cannot tell; do not restart the operator because the API server is unreachable.
+            _healthy = true;
         }
     }
 

@@ -13,6 +13,10 @@
     <ProjectReference Include="..\..\src\Operator.Core\Operator.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <!-- The generator's structural-schema checks, run again on the committed chart. -->
+    <Compile Include="..\..\build\CrdGen\StructuralSchema.cs" Link="StructuralSchema.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>

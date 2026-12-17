@@ -1,0 +1,2 @@
+{{- /* Renders nothing: fails a second install of the chart in the same cluster (see _helpers.tpl). */}}
+{{- include "singleton-operator.assertSingleInstall" . }}

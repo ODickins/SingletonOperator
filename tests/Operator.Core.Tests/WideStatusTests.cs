@@ -92,7 +92,7 @@ public sealed class WideStatusTests
     [Fact]
     public void A_waiting_singleton_without_a_pod_reports_no_location()
     {
-        var s = Singleton(x => x.Status = new() { PodName = Name, NodeName = "node-a", PodIP = "10.0.0.7", BackoffUntil = Now.AddMinutes(1), ConsecutiveFailures = 3 });
+        var s = Singleton(x => x.Status = new() { PodName = Name, NodeName = "node-a", PodIP = "10.0.0.7", BackoffUntil = Now.AddMinutes(1), BackoffTemplateHash = PodBuilder.TemplateHash(x), ConsecutiveFailures = 3 });
 
         var action = Decide(s, new NoPod(), NoStorage);
 

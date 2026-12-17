@@ -84,7 +84,7 @@ spec:
                 fieldRef:
                   fieldPath: metadata.namespace
             - name: OPERATOR_NAME
-              value: {{ include "singleton-operator.fullname" . | quote }}
+              value: {{ include "singleton-operator.operatorName" . | quote }}
             - name: PROBE_PORT
               value: {{ .Values.metrics.port | quote }}
             - name: Logging__LogLevel__Default

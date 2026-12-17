@@ -9,3 +9,12 @@ keywords:
   - operator
   - singleton
   - workload
+# The image the release workflow published with this chart version: the repository and the digest
+# of its signed multi-arch index (build/set-chart-release.ps1 writes them; empty in the source
+# chart). The image helper in templates/_helpers.tpl pins to it. It lives here and not in
+# values.yaml so that it always belongs to the chart version being installed: values carry over
+# from an older release (helm upgrade --reuse-values) or are copied into values files
+# (helm show values), and a pin there would keep running the older image under a newer chart.
+annotations:
+  odickins.github.io/image-repository: ""
+  odickins.github.io/image-digest: ""

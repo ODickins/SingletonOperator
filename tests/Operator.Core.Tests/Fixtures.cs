@@ -18,37 +18,36 @@ internal static class Fixtures
     public static readonly IReadOnlyList<ObservedClaim> NoStorage = [];
 
     /// <summary>The first storage entry (or a stand-in for a Singleton without storage).</summary>
-    public static V1SingletonVolumeClaim FirstVolume(V1Singleton s) =>
-        s.Spec.VolumeClaims is { Count: > 0 } v ? v[0] : VolumeClaim("data", "1Gi");
+    public static V1SingletonStorage FirstVolume(V1Singleton s) =>
+        s.Spec.Storage is { Count: > 0 } v ? v[0] : StorageEntry("data", "1Gi");
 
-    /// <summary>A volume claim entry, shaped like a StatefulSet's volumeClaimTemplates entry.</summary>
-    public static V1SingletonVolumeClaim VolumeClaim(string name, string size, string? storageClassName = null, string? claimName = null) => new()
+    /// <summary>A spec.storage entry; mountPath defaults to /&lt;name&gt;.</summary>
+    public static V1SingletonStorage StorageEntry(string name, string size, string? storageClassName = null, string? claimName = null, bool? retainOnDelete = null, string? mountPath = null) => new()
     {
-        Metadata = new V1SingletonClaimMetadata { Name = name },
-        Spec = new V1SingletonClaimSpec
-        {
-            StorageClassName = storageClassName,
-            Resources = new V1SingletonClaimResources { Requests = new V1SingletonStorageRequest { Storage = size } },
-        },
+        Name = name,
+        Size = size,
+        StorageClassName = storageClassName,
         ClaimName = claimName,
+        RetainOnDelete = retainOnDelete,
+        MountPath = mountPath ?? "/" + name,
     };
 
-    /// <summary>Adds a volume claim and mounts it into the first container.</summary>
-    public static void AddVolume(V1Singleton s, V1SingletonVolumeClaim volume, string mountPath)
+    /// <summary>Adds a storage entry mounted at <paramref name="mountPath"/>.</summary>
+    public static void AddVolume(V1Singleton s, V1SingletonStorage volume, string mountPath)
     {
-        s.Spec.VolumeClaims ??= [];
-        s.Spec.VolumeClaims.Add(volume);
-        var container = s.Spec.Template.Spec.Containers[0];
-        container.VolumeMounts ??= [];
-        container.VolumeMounts.Add(new V1VolumeMount { Name = volume.Metadata.Name, MountPath = mountPath });
+        volume.MountPath = mountPath;
+        s.Spec.Storage ??= [];
+        s.Spec.Storage.Add(volume);
     }
 
-    /// <summary>Sets persistentVolumeClaimRetentionPolicy.whenDeleted.</summary>
-    public static void SetRetain(V1Singleton s, bool retain) =>
-        s.Spec.PersistentVolumeClaimRetentionPolicy = new V1SingletonClaimRetentionPolicy
+    /// <summary>Sets retainOnDelete on every storage entry of <paramref name="s"/>.</summary>
+    public static void SetRetain(V1Singleton s, bool retain)
+    {
+        foreach (var volume in s.Spec.Storage ?? [])
         {
-            WhenDeleted = retain ? V1SingletonClaimRetentionPolicy.Retain : V1SingletonClaimRetentionPolicy.Delete,
-        };
+            volume.RetainOnDelete = retain;
+        }
+    }
 
     /// <summary>A single-claim observation for the first storage entry.</summary>
     public static IReadOnlyList<ObservedClaim> One(V1Singleton s, PvcState state) => [new(FirstVolume(s), state)];
@@ -97,7 +96,7 @@ internal static class Fixtures
 
     public static V1Singleton WithStorage(bool retain = true) => Singleton(s =>
     {
-        AddVolume(s, VolumeClaim("data", "2Gi"), "/app/data");
+        AddVolume(s, StorageEntry("data", "2Gi"), "/app/data");
         SetRetain(s, retain);
     });
 
@@ -164,7 +163,9 @@ internal static class Fixtures
     {
         yield return new NodeNotChecked();
         yield return new NodeReachable();
-        yield return new NodeLost("node-a", Now.AddHours(-1));
-        yield return new NodeLost("node-a", null);
+        yield return new NodeLost("node-a", Now.AddHours(-1), Now.AddHours(-1));
+        yield return new NodeLost("node-a", Now.AddHours(-1), null);
+        yield return new NodeLost("node-a", null, null);
+        yield return new NodeForbidden("node-a", "HTTP 403: nodes \"node-a\" is forbidden");
     }
 }

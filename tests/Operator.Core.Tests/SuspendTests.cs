@@ -154,8 +154,8 @@ public sealed class SuspendTests
     {
         var s = Suspended(Singleton(x =>
         {
-            AddVolume(x, VolumeClaim("a", "1Gi", claimName: "same"), "/a");
-            AddVolume(x, VolumeClaim("b", "1Gi", claimName: "same"), "/b");
+            AddVolume(x, StorageEntry("a", "1Gi", claimName: "same"), "/a");
+            AddVolume(x, StorageEntry("b", "1Gi", claimName: "same"), "/b");
         }));
         var pod = new PodRunning(OwnedPod(s));
 
@@ -172,12 +172,12 @@ public sealed class SuspendTests
     {
         var s = Singleton(x =>
         {
-            AddVolume(x, VolumeClaim("a", "1Gi", claimName: "same"), "/a");
-            AddVolume(x, VolumeClaim("b", "1Gi", claimName: "same"), "/b");
+            AddVolume(x, StorageEntry("a", "1Gi", claimName: "same"), "/a");
+            AddVolume(x, StorageEntry("b", "1Gi", claimName: "same"), "/b");
         });
         var pod = new PodRunning(OwnedPod(s, ready: false));
 
-        var lost = SingletonReconciler.Decide(s, pod, NoStorage, new NodeLost("node-a", Now.AddHours(-1)), NodeLossRecoveryPolicy.Default, Now);
+        var lost = SingletonReconciler.Decide(s, pod, NoStorage, new NodeLost("node-a", Now.AddHours(-1), Now.AddHours(-1)), NodeLossRecoveryPolicy.Default, Now);
         lost.Value.Should().BeOfType<Wait>().Which.Reason.Should().Be(WaitReason.NodeLost);
         Ready(Compute(s, pod, NoStorage, lost, Now)).Reason.Should().Be("NodeLost");
 
@@ -190,11 +190,11 @@ public sealed class SuspendTests
     {
         var s = Singleton(x =>
         {
-            AddVolume(x, VolumeClaim("a", "1Gi", claimName: "same"), "/a");
-            AddVolume(x, VolumeClaim("b", "1Gi", claimName: "same"), "/b");
+            AddVolume(x, StorageEntry("a", "1Gi", claimName: "same"), "/a");
+            AddVolume(x, StorageEntry("b", "1Gi", claimName: "same"), "/b");
             SetRetain(x, retain: false);
         });
-        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+        var stale = PvcBuilder.Build(s, StorageEntry("old", "1Gi", retainOnDelete: false));
         SetRetain(s, retain: true);
         Suspended(s);
 
@@ -219,10 +219,10 @@ public sealed class SuspendTests
     }
 
     [Fact]
-    public void Retain_still_releases_unreferenced_claims()
+    public void Unreferenced_claims_are_still_released_while_suspended()
     {
         var s = WithStorage(retain: false);
-        var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+        var stale = PvcBuilder.Build(s, StorageEntry("old", "1Gi", retainOnDelete: false));
         SetRetain(s, retain: true);
         Suspended(s);
 
@@ -234,11 +234,11 @@ public sealed class SuspendTests
     public void Several_claims_none_created_and_existing_ones_kept()
     {
         var s = Suspended(WithStorage());
-        AddVolume(s, VolumeClaim("logs", "1Gi"), "/logs");
+        AddVolume(s, StorageEntry("logs", "1Gi"), "/logs");
         IReadOnlyList<ObservedClaim> claims =
         [
             ObservePvc(s, Claim(s)),
-            new(s.Spec.VolumeClaims![1], new PvcMissing()),
+            new(s.Spec.Storage![1], new PvcMissing()),
         ];
 
         Decide(s, new NoPod(), claims).Value.Should().Be(new Wait(WaitReason.Suspended, SingletonReconciler.RequeueSteady));
@@ -252,7 +252,7 @@ public sealed class SuspendTests
     {
         var s = Suspended(Singleton(x => x.Status = new() { PodName = Name }));
         var pod = new PodTerminating(Evicted(s, TimeSpan.FromMinutes(5)));
-        var lost = new NodeLost("node-a", Now.AddHours(-1));
+        var lost = new NodeLost("node-a", Now.AddHours(-1), Now.AddHours(-1));
 
         var action = SingletonReconciler.Decide(s, pod, NoStorage, lost, On, Now);
 
@@ -272,7 +272,7 @@ public sealed class SuspendTests
     {
         var s = Suspended(Singleton());
         var pod = new PodRunning(OwnedPod(s, ready: false));
-        var lost = new NodeLost("node-a", Now.AddHours(-1));
+        var lost = new NodeLost("node-a", Now.AddHours(-1), Now.AddHours(-1));
 
         var awaiting = SingletonReconciler.Decide(s, pod, NoStorage, lost, On, Now);
         awaiting.Value.Should().BeOfType<Wait>().Which.Reason.Should().Be(WaitReason.NodeLostAwaitingEviction);
@@ -291,7 +291,7 @@ public sealed class SuspendTests
         var s = Suspended(Singleton());
         var pod = new PodRunning(OwnedPod(s, ready: false));
 
-        var action = SingletonReconciler.Decide(s, pod, NoStorage, new NodeLost("node-a", null), On, Now);
+        var action = SingletonReconciler.Decide(s, pod, NoStorage, new NodeLost("node-a", null, null), On, Now);
 
         action.Value.Should().NotBeOfType<DeletePod>();
         action.Value.Should().NotBeOfType<ForceDeletePod>();
@@ -437,10 +437,10 @@ public sealed class SuspendTests
                                 var s = Suspended(make());
                                 if (backoff)
                                 {
-                                    s.Status = new V1SingletonStatus { PodName = Name, ConsecutiveFailures = 3, BackoffUntil = Now.AddMinutes(5) };
+                                    s.Status = new V1SingletonStatus { PodName = Name, ConsecutiveFailures = 3, BackoffUntil = Now.AddMinutes(5), BackoffTemplateHash = PodBuilder.TemplateHash(s) };
                                 }
 
-                                var stale = PvcBuilder.Build(s, VolumeClaim("old", "1Gi"));
+                                var stale = PvcBuilder.Build(s, StorageEntry("old", "1Gi", retainOnDelete: false));
                                 var because = $"pod {pod.Value!.GetType().Name}, pvc {pvc.Value!.GetType().Name}, node {node}, recovery {recovery.Enabled}, backoff {backoff}";
                                 var action = SingletonReconciler.Decide(s, pod, One(s, pvc), [stale], node, recovery, Now).Value;
 

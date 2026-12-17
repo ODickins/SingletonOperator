@@ -2,15 +2,21 @@
 replicaCount: 2
 
 image:
-  # -- Operator image repository (required), e.g. ghcr.io/<owner>/singleton-operator.
+  # -- Operator image repository (required). The published chart sets it to
+  # ghcr.io/odickins/singleton-operator; the source chart leaves it empty.
   repository: ""
-  # -- Image tag. Defaults to the chart appVersion.
+  # -- Image tag. Used when digest is empty. With neither set, the published chart pulls the
+  # signed image by the digest recorded in its Chart.yaml annotations (only while repository is
+  # still the published one), and otherwise the chart appVersion tag.
   tag: ""
   # -- Optional image digest (sha256:...). Takes precedence over the tag.
   digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
+# -- Name overrides apply to the namespaced objects only. Cluster-scoped objects (ClusterRoles,
+# ClusterRoleBinding, admission policies) are always named singleton-operator*: install the chart
+# once per cluster, and a second install collides with the first instead of locking it out.
 nameOverride: ""
 fullnameOverride: ""
 
@@ -52,17 +58,19 @@ admissionPolicy:
 # (Ready=Unknown). Off: the pod stays until a human deletes the node or force-deletes the pod, which
 # keeps the at-most-one guarantee. On: once the pod's node.kubernetes.io/unreachable toleration
 # runs out (300s by default), Kubernetes evicts it, setting its deletionTimestamp (now plus the
-# grace period). With no kubelet to confirm, the pod then stays Terminating; once the deletion
-# deadline plus timeoutSeconds has passed, the operator force-deletes it and starts a replacement
+# grace period). With no kubelet to confirm, the pod then stays Terminating; once timeoutSeconds
+# has passed after its deletion deadline (and after the loss and its eviction, or its toleration
+# if it was not evicted; see the README), the operator force-deletes it and starts a replacement
 # on a healthy node. The timeout is a delay, not proof: a node that is only partitioned may still
-# be running the old container. A pod whose unreachable tolerations are all unlimited is never evicted, and
+# be running the old container. A pod whose unreachable tolerations are all unlimited is not
+# recovered unless Kubernetes evicted it anyway (for example under not-ready), and
 # recovery waits while Kubernetes pauses evictions (large or total zone outages). A deleted Node
 # object is left to Kubernetes' pod garbage collector. Each Singleton can override both settings
 # in spec.nodeLossRecovery; these are the defaults for Singletons that do not.
 nodeLossRecovery:
   # -- Default for spec.nodeLossRecovery.enabled.
   enabledByDefault: false
-  # -- Default for spec.nodeLossRecovery.timeoutSeconds: seconds after the evicted pod's deletionTimestamp before it is force-deleted.
+  # -- Default for spec.nodeLossRecovery.timeoutSeconds: seconds added to the pod's deletion deadline (and to the loss, its eviction, or its toleration if it was not evicted; see the README) before it is force-deleted.
   timeoutSeconds: 60
 
 metrics:
@@ -77,6 +85,36 @@ metrics:
     interval: 30s
     scrapeTimeout: 10s
     labels: {}
+
+# NetworkPolicy for the operator pods (CIS 5.3.2). Off by default: the API server is not a pod, so
+# egress to it can only be allowed by IP and port, and a wrong guess cuts the operator off from the
+# API server (no Singleton pod is then started or replaced). See docs/install.md before enabling.
+networkPolicy:
+  # -- Create a NetworkPolicy that denies all other traffic to and from the operator pods.
+  enabled: false
+  apiServer:
+    # -- Destination CIDRs for API server traffic, e.g. your control-plane node or endpoint IPs
+    # (`kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes`). Empty
+    # allows the ports below to any address.
+    cidrs: []
+    # -- TCP ports of the API server as the CNI sees them: usually the endpoint port after
+    # kube-proxy's DNAT (6443 on kubeadm and kind, 443 on many managed clusters), not the Service's 443.
+    ports: [443, 6443]
+  dns:
+    # -- NetworkPolicy peers allowed for DNS (UDP/TCP 53). Empty allows DNS to any address
+    # (needed for node-local DNS caches on a link-local IP).
+    to:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+  metrics:
+    # -- NetworkPolicy peers (podSelector/namespaceSelector/ipBlock) allowed to connect to the
+    # probe/metrics port, e.g. your Prometheus. Empty: no pod may connect. Kubelet probes come from
+    # the node and are allowed by most CNIs regardless; if yours blocks them, add the node CIDRs here.
+    from: []
 
 # -- Minimum log level: Trace, Debug, Information, Warning, Error.
 logLevel: Information

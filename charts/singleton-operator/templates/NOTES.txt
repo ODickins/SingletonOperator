@@ -1,12 +1,20 @@
 singleton-operator {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
   kubectl -n {{ .Release.Namespace }} get deploy,pods -l app.kubernetes.io/instance={{ .Release.Name }}
-  kubectl -n {{ .Release.Namespace }} get lease {{ include "singleton-operator.fullname" . }}-leader -o jsonpath='{.spec.holderIdentity}'
+  kubectl -n {{ .Release.Namespace }} get lease {{ include "singleton-operator.leaseName" . }} -o jsonpath='{.spec.holderIdentity}'
 
-Create a Singleton (short name: sgl):
+This install manages Singletons in every namespace. Install the chart only once per cluster: a
+second install (another release name or namespace) would stop both operators from creating
+Singleton pods. Its cluster-scoped objects are named singleton-operator* in every release.
 
-  kubectl apply -f examples/uptime-kuma.yaml
-  kubectl get sgl -A
+Try the example Singleton (short name: sgl):
+
+  kubectl create namespace uptime-kuma
+  kubectl apply -n uptime-kuma -f https://raw.githubusercontent.com/ODickins/SingletonOperator/v{{ .Chart.Version }}/examples/uptime-kuma.yaml
+  kubectl get sgl -n uptime-kuma -o wide
+  kubectl describe sgl -n uptime-kuma uptime-kuma
+
+How to declare your own: https://github.com/ODickins/SingletonOperator/blob/v{{ .Chart.Version }}/docs/declaring-a-singleton.md
 
 {{- if .Values.crds.install }}
 
@@ -26,7 +34,20 @@ at admission.
 {{- if .Values.nodeLossRecovery.enabledByDefault }}
 
 nodeLossRecovery.enabledByDefault=true: when a node stops responding and Kubernetes evicts a
-Singleton pod on it, the pod is force-deleted {{ .Values.nodeLossRecovery.timeoutSeconds }}s after its deletion deadline and recreated
-elsewhere (unless a Singleton sets spec.nodeLossRecovery.enabled=false). A partitioned node may
+Singleton pod on it, the pod is force-deleted {{ .Values.nodeLossRecovery.timeoutSeconds }}s after its deletion deadline (and after the loss
+and its eviction, or its toleration if it was not evicted; see the README's "Recovering from a lost node") and recreated elsewhere (unless a Singleton sets spec.nodeLossRecovery.enabled=false). A partitioned node may
 briefly still run the old container.
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+
+networkPolicy.enabled=true: {{ if .Values.networkPolicy.metrics.from }}only the peers in networkPolicy.metrics.from may connect to the
+operator pods, on port {{ .Values.metrics.port }}{{ else }}no pod may connect to the operator pods (networkPolicy.metrics.from
+is empty){{ end }}. The operator may connect only to the API server (TCP {{ join ", " .Values.networkPolicy.apiServer.ports }}{{ with .Values.networkPolicy.apiServer.cidrs }} to {{ join ", " . }}{{ end }})
+and DNS. A current Lease proves nothing yet: connections opened before the policy keep working.
+Check with a fresh connection from a pod with the operator's labels (see "Network policy and metrics"
+in https://github.com/ODickins/SingletonOperator/blob/v{{ .Chart.Version }}/docs/install.md). If the
+API server is blocked, set networkPolicy.apiServer.cidrs and ports to what your cluster uses.
+{{- if and .Values.metrics.serviceMonitor.enabled (not .Values.networkPolicy.metrics.from) }}
+Prometheus cannot scrape /metrics until you add it to networkPolicy.metrics.from.
+{{- end }}
 {{- end }}

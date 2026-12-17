@@ -38,5 +38,8 @@ public static class SingletonConstants
         public const string Ready = "Ready";
         public const string PodScheduled = "PodScheduled";
         public const string StorageBound = "StorageBound";
+
+        /// <summary>Each claim's owner references match its storage entry's retainOnDelete, and no other Singleton's reference is left on one.</summary>
+        public const string ClaimOwnership = "ClaimOwnership";
     }
 }

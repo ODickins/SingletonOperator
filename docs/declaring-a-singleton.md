@@ -2,7 +2,7 @@
 
 ← Back to [Getting started](../README.md#getting-started)
 
-A Singleton is declared in YAML, like any other workload. If you know a StatefulSet, it will look familiar: there is a pod `template`, but no `replicas`, `selector` or `serviceName`. Storage is declared with `volumeClaims`: the claims for that one pod. A StatefulSet has `volumeClaimTemplates` because each entry is stamped out once per replica; a Singleton has a single pod, so there is nothing to template, and each entry *is* the claim.
+A Singleton is declared in YAML, like any other workload: a pod `template`, plus optional `storage` for the pod's persistent volumes. There are no `replicas`, `selector` or `serviceName`.
 
 ## The smallest Singleton
 
@@ -41,11 +41,9 @@ spec:
     metadata:
       labels: {}                  # your labels and annotations, copied to the pod
     spec: {}                      # a normal pod spec
-  volumeClaims: []                # optional: the pod's persistent storage
+  storage: []                     # optional: the pod's persistent storage
   nodeLossRecovery: {}            # optional: opt in to recovery from a lost node
   suspend: false                  # optional: true stops the pod and keeps everything else
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: Retain           # optional: Retain (default) or Delete
 ```
 
 ### `spec.template`
@@ -53,37 +51,78 @@ spec:
 A standard Kubernetes pod template: containers, probes, resources, environment, scheduling and so on. Anything a Deployment or StatefulSet template accepts works here, with two rules:
 
 - `restartPolicy` must be `Always` or left out. The operator always sets it to `Always`, so the kubelet restarts crashed containers in place.
-- Don't declare a volume in `template.spec.volumes` with the same name as a `volumeClaims` entry: the operator adds that volume itself.
+- Don't declare a volume in `template.spec.volumes` with the same name as a `storage` entry: the operator adds that volume itself.
 
-### `spec.volumeClaims`
+#### Which pod fields, and server-side apply
 
-The pod's persistent storage (up to 16 entries). Each entry is written like an entry of a StatefulSet's `volumeClaimTemplates`, but it describes one claim, not a template. For each entry the operator:
+The CRD describes the pod template field by field, as the Kubernetes version the operator is built against defines it (the KubernetesClient package; `kubectl explain singleton.spec.template` names the version). A pod field added in a later Kubernetes version is not accepted. A client using strict field validation (the `kubectl apply` default) and any server-side apply (`kubectl apply --server-side`, Argo CD and Flux with server-side apply, at any validation level) gets an error (`unknown field`, or `field not declared in schema`). A client using `--validate=warn` has the field dropped with a warning, and one using `--validate=false` has it dropped silently. The CRD does not keep unknown pod fields on purpose: the operator reads the template into that same model, so a kept field would still never reach the pod, and nothing would say so. A newer field becomes usable with the operator release that updates the package.
 
-1. creates a PersistentVolumeClaim named `<singleton>-<metadata.name>` (for example `my-service-data`), before the pod starts,
-2. adds a pod volume called `metadata.name` that refers to that claim.
+Lists in the template merge under server-side apply (`kubectl apply --server-side`, Argo CD and Flux with server-side apply) exactly as they do in a Deployment, using the markers upstream Kubernetes puts on the pod types: `containers`, `initContainers`, `volumes`, `imagePullSecrets` and the like merge by `name`, `env` by `name`, `ports` by `containerPort` and `protocol`, `volumeMounts` by `mountPath`, `volumeDevices` by `devicePath`, `topologySpreadConstraints` by `topologyKey` and `whenUnsatisfiable`, and lists such as `command`, `args` and `tolerations` are replaced as a whole. So two field managers can each own their own containers or environment variables. As in any such list, the keys must be unique: a Singleton with two `env` entries of the same name, or two `ports` with the same `containerPort` and `protocol`, is refused (a Deployment accepts the duplicate `env` entry, but server-side apply cannot handle it there either). The API server fills in `protocol: TCP` on a port without one, as it does for a pod, and `name: ""` on an `imagePullSecrets` entry without one.
 
-You mount it yourself with `volumeMounts` in the container, using `metadata.name`.
+### `spec.storage`
+
+The pod's persistent storage (up to 16 entries). For each entry the operator:
+
+1. creates a PersistentVolumeClaim named `<singleton>-<name>` (for example `my-service-data`), before the pod starts,
+2. adds a pod volume called `name` that refers to that claim,
+3. mounts it at `mountPath` in every container and init container of the pod.
+
+```yaml
+spec:
+  storage:
+    - name: data                  # pod volume "data", claim my-service-data
+      size: 2Gi
+      mountPath: /var/lib/my-service
+```
 
 | Field | Required | Notes |
 |---|---|---|
-| `metadata.name` | yes | Name of the pod volume, and the claim's name suffix. |
-| `metadata.labels` / `metadata.annotations` | no | Set on the claim when it is created. |
-| `spec.resources.requests.storage` | yes | Size, e.g. `2Gi`. |
-| `spec.accessModes` | no | Defaults to `[ReadWriteOnce]`. |
-| `spec.storageClassName` | no | Defaults to the cluster's default class. |
-| `spec.volumeMode` | no | `Filesystem` (default) or `Block`. |
-| `claimName` | no | Use this claim name instead of `<singleton>-<metadata.name>`. See [Moving from a StatefulSet](#moving-from-a-statefulset). |
+| `name` | yes | Name of the pod volume, and the claim's name suffix. Unique within the list. |
+| `size` | yes | Size of the claim, e.g. `2Gi`. |
+| `mountPath` | yes | Where the volume is mounted, in every container and init container. Unique within the list. See [Mounts](#mounts). |
+| `retainOnDelete` | no | `true` (default) keeps the claim and its data when the Singleton is deleted; `false` deletes the claim with it. See [Retention](#retention). |
+| `storageClassName` | no | Defaults to the cluster's default class. |
+| `accessModes` | no | Defaults to `[ReadWriteOncePod]`. See [Access modes](#access-modes). |
+| `volumeMode` | no | `Filesystem` (default) or `Block`. See [Mounts](#mounts). |
+| `claimName` | no | Use this claim name instead of `<singleton>-<name>`. See [Moving from a StatefulSet](#moving-from-a-statefulset). |
+| `labels` / `annotations` | no | Set on the claim when it is created. |
 
-The entry is only used when the claim is created. The operator never edits the claim afterwards, so changing the size or class later does not resize or move the claim. The `StorageBound` condition reports the difference (`ClaimSpecDiffers`).
+`size`, `storageClassName`, `accessModes`, `volumeMode`, `labels` and `annotations` are only used when the claim is created. The operator never edits the claim afterwards, so changing the size or class later does not resize or move the claim. The `StorageBound` condition reports the difference (`ClaimSpecDiffers`).
 
-### `spec.persistentVolumeClaimRetentionPolicy`
+#### Mounts
 
-What happens to the claims when the Singleton is deleted:
+The volume is mounted at `mountPath` in every container and init container (ephemeral debug containers are not part of the template and get nothing). With `volumeMode: Block` the claim is a raw block device: instead of a `volumeMounts` entry, each container gets a `volumeDevices` entry with `devicePath` set to `mountPath`, for example `/dev/xvdb`.
 
-- `whenDeleted: Retain` (default): the claims, and your data, are kept. A new Singleton with the same name (and the same `volumeClaims` entries) takes them back, data included. Delete them by hand when you no longer need them.
-- `whenDeleted: Delete`: the claims are deleted with the Singleton.
+In each container and init container:
 
-`whenScaled` is accepted so a StatefulSet's policy can be pasted in, but it has no effect: a Singleton never scales.
+- Your own `volumeMounts` entry for the `storage` entry's volume at `mountPath` (for `volumeMode: Block`, a `volumeDevices` entry with that `devicePath`) is kept as written, so its `subPath`, `subPathExpr`, `readOnly`, `mountPropagation` and `recursiveReadOnly` apply. If there are two (`/data` and `/data/`), only the first is kept.
+- Otherwise the operator adds a plain one.
+- Any other `volumeMounts` or `volumeDevices` entry at `mountPath` (another volume, or the entry's volume in the list that does not suit its volume mode) is removed, because Kubernetes refuses two mounts at one path. `/data` and `/data/` count as the same path.
+- Your mounts of the entry's volume at other paths stay, for example to mount part of the claim elsewhere with `subPath`. They must suit the volume mode: Kubernetes refuses a pod that mounts a `Block` claim with `volumeMounts`, or a `Filesystem` claim with `volumeDevices`, and the Singleton then reports `Rejected`.
+
+For example, a backup sidecar can mount the volume at `mountPath` with `readOnly: true`, and only that container's mount is read-only. That is the only way to restrict a container: a read-only mount at another path is an extra mount, and the container can still write through the one at `mountPath`. A kept mount is part of the template, so changing it (say its `subPath`) recreates the pod.
+
+Changing `name`, `mountPath`, `volumeMode` or `claimName` changes what the pod mounts, so the pod is recreated.
+
+#### Retention
+
+Each entry decides for its own claim what happens when the Singleton is deleted:
+
+- `retainOnDelete: true` (or unset): the claim, and your data, are kept. A new Singleton with the same name and the same `storage` entry takes it back, data included. Delete it by hand when you no longer need it.
+- `retainOnDelete: false`: the claim has an owner reference to the Singleton, so Kubernetes deletes it with the Singleton.
+
+You can change `retainOnDelete` at any time; the operator adds or removes the claim's owner reference without restarting the pod. A claim whose entry you remove (or rename, or point elsewhere with `claimName`) is always kept: the operator removes its owner reference, because the setting that asked for deletion is gone. The `ClaimOwnership` condition reports whether every claim's owner references match; if the API server refuses a change, it says which claim and what that means (reason `Rejected`), and the pod keeps running.
+
+#### Access modes
+
+A claim the operator creates without `accessModes` gets `[ReadWriteOncePod]`. With it, Kubernetes refuses to start any second pod that mounts the claim, on any node: a debug pod, a backup job, or another workload pointed at `my-service-data` stays `Pending` (or, if it has a higher priority, preempts the Singleton's pod) instead of writing to the live data. `ReadWriteOnce` only keeps pods on *other* nodes out; a second pod on the same node can mount it. This is a second safeguard below the operator, which already never runs two Singleton pods at once. It works through the scheduler, so it does not stop a copy still running on a node that has lost contact with the cluster; see [Recovering from a lost node](../README.md#recovering-from-a-lost-node-opt-in) for that.
+
+`ReadWriteOncePod` needs storage that supports it: a CSI driver (most current ones do), or a pre-provisioned PersistentVolume that lists `ReadWriteOncePod` in its own `accessModes`. With storage that does not, the claim stays `Pending`: the claim's events usually say why (for example `ProvisioningFailed`), and the Singleton's `StorageBound` condition (`ClaimPending`) points here. To use `ReadWriteOnce` instead:
+
+1. Set `accessModes: [ReadWriteOnce]` on the `storage` entry.
+2. Recreate the claim, because Kubernetes does not let a claim's access modes change. A claim that never bound holds no data: set `spec.suspend: true`, wait for the pod to go, `kubectl delete pvc <claim>`, then remove `spec.suspend`. The operator creates the claim again with the new access modes.
+
+A claim the operator did not create (taken over with `claimName`, or made by hand and labelled for the Singleton) keeps the access modes it was created with (a StatefulSet's claim usually has `[ReadWriteOnce]`). For an entry without `accessModes`, the operator reports a claim whose access modes are not `[ReadWriteOncePod]` as `ClaimSpecDiffers` (`accessModes default to [ReadWriteOncePod] but the claim has [ReadWriteOnce].`); the pod still runs. Set `accessModes` on the entry to the claim's access modes to accept them.
 
 ### `spec.nodeLossRecovery`
 
@@ -97,7 +136,9 @@ spec:
     # the node is only cut off from the network, not dead. Leave unset to use the cluster default.
     enabled: true
     # Optional. Seconds to wait after the evicted pod's deletion deadline (deletionTimestamp, which
-    # already includes terminationGracePeriodSeconds) before force-deleting it. 0-86400. Default 60.
+    # already includes terminationGracePeriodSeconds) before force-deleting it, and never sooner than
+    # this long after the loss or the eviction itself (for a pod deleted without an eviction, after an
+    # eviction from this loss was due; see the README). 0-86400. Default 60.
     timeoutSeconds: 60
 ```
 
@@ -119,16 +160,12 @@ metadata:
 spec:
   nodeLossRecovery:
     enabled: false                     # opt out: never force-delete; wait for a human if the node is lost
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: Retain
-  volumeClaims:
-    - metadata:
-        name: data                       # claim: my-service-data
-      spec:
-        accessModes: [ReadWriteOnce]
-        resources:
-          requests:
-            storage: 2Gi
+  storage:
+    - name: data                       # claim: my-service-data
+      size: 2Gi
+      mountPath: /var/lib/my-service   # in every container
+      retainOnDelete: true             # the default: keep the claim when the Singleton is deleted
+      accessModes: [ReadWriteOncePod]  # the default: no second pod may mount the claim (see Access modes)
   template:
     metadata:
       labels:
@@ -145,9 +182,6 @@ spec:
             httpGet:
               path: /healthz
               port: http
-          volumeMounts:
-            - name: data                 # the volumeClaims entry's metadata.name
-              mountPath: /var/lib/my-service
           resources:
             requests:
               cpu: 50m
@@ -177,9 +211,10 @@ A complete working example is in [`examples/uptime-kuma.yaml`](../examples/uptim
 | You change | What happens |
 |---|---|
 | `spec.template` (image, env, resources, ...) | The pod is recreated: the old one is deleted, and the new one starts once it is gone. There is never an overlap. |
-| A `volumeClaims` entry's `metadata.name` or `claimName` | The pod is recreated, pointing at the new claim. |
-| A `volumeClaims` entry's size, class or access modes | Nothing happens to the existing claim; `StorageBound` reports the difference. |
-| `persistentVolumeClaimRetentionPolicy` | The claims' owner references are updated. The pod is not restarted. |
+| A `storage` entry's `name` or `claimName` | The pod is recreated, pointing at the new claim. The old claim is kept. |
+| A `storage` entry's `mountPath` or `volumeMode` | The pod is recreated with the new mount. (`volumeMode` cannot change on an existing claim; `StorageBound` reports the difference.) |
+| A `storage` entry's size, class or access modes | Nothing happens to the existing claim; `StorageBound` reports the difference. To apply new access modes, recreate the claim (see [Access modes](#access-modes)). |
+| A `storage` entry's `retainOnDelete` | That claim's owner reference is updated. The pod is not restarted. If the API server refuses the change, the `ClaimOwnership` condition says so (reason `Rejected`) and the pod keeps running. |
 | `nodeLossRecovery` | Takes effect on the next reconcile. The pod is not restarted. |
 | `suspend` | `true` stops the pod; `false` (or removing it) starts it again. See below. |
 
@@ -201,7 +236,7 @@ While suspended:
 
 - The pod is deleted gracefully, with its own `terminationGracePeriodSeconds`, and no new pod is created. A `PodDeleted` event says the pod was stopped because the Singleton is suspended.
 - The `POD` column is cleared at once. Once the pod is gone, `status.phase` is `Suspended` and `Ready` is `False` with reason `Suspended`. If the spec has an error (for example a claim the Singleton does not own), the phase is `Failed` instead, so the error stays visible.
-- Claims and their data are kept, and `persistentVolumeClaimRetentionPolicy` still applies to them. A claim that does not exist yet is created when the Singleton is started again.
+- Claims and their data are kept, and `retainOnDelete` still applies to them. A claim that does not exist yet is created when the Singleton is started again.
 - Changes to `spec.template` are taken up when the Singleton is started again.
 - If the pod's node is lost, node-loss handling works as usual, but the pod is not recreated.
 
@@ -209,11 +244,9 @@ Starting again creates the pod as usual. It does not count as a restart (`restar
 
 If you manage Singletons with GitOps (Argo CD, Flux), set `suspend` in the source manifest: a sync that applies the manifest without it starts the pod again.
 
-A Singleton that still uses the removed `spec.storage` cannot be suspended until it is [migrated](#migrating-from-specstorage): the admission policy checks the whole spec on every spec change.
-
 ## Moving from a StatefulSet
 
-A StatefulSet's `template` and `persistentVolumeClaimRetentionPolicy` can be pasted in unchanged. Paste its `volumeClaimTemplates` entries under `volumeClaims` (rename the key; the entries themselves are unchanged). Drop `replicas`, `selector`, `serviceName` and `podManagementPolicy`.
+Copy the StatefulSet's `template`, drop `replicas`, `selector`, `serviceName` and `podManagementPolicy`, and turn each `volumeClaimTemplates` entry into a `storage` entry: `metadata.name` becomes `name`, `spec.resources.requests.storage` becomes `size`, `spec.accessModes` becomes `accessModes`, and the `volumeMounts` entry for it in the template becomes the entry's `mountPath` (remove it from the template, or leave it: a mount of the entry's volume at that path is kept as written, `subPath` included). The StatefulSet's `persistentVolumeClaimRetentionPolicy.whenDeleted: Delete` becomes `retainOnDelete: false` on each entry.
 
 To keep the StatefulSet's data, take over its claim:
 
@@ -229,7 +262,7 @@ To keep the StatefulSet's data, take over its claim:
 
    The operator refuses a claim that something other than a Singleton owns (`ClaimOwnedElsewhere`), because deleting that owner would delete the claim. It does not remove the owner reference for you.
 
-3. Set `claimName` on the `volumeClaims` entry to the existing claim, for example `data-web-0`.
+3. Set `claimName` on the `storage` entry to the existing claim, for example `data-web-0`.
 4. Label the claim so the operator may take it over:
 
    ```powershell
@@ -238,62 +271,9 @@ To keep the StatefulSet's data, take over its claim:
 
 5. Apply the Singleton.
 
-Until the claim is labelled, the Singleton reports `ClaimNameConflict` and does not start the pod. While another pod still uses the claim (for example the StatefulSet's pod, still terminating), it reports `ClaimInUse` and starts its pod once that pod is gone.
+Until the claim is labelled, the Singleton reports `ClaimNameConflict` and does not start the pod. While another pod still uses the claim (for example the StatefulSet's pod, still terminating), it reports `ClaimInUse` and starts its pod once that pod is gone. If the operator cannot list the pods in the namespace, it cannot tell whether the claim is free, so it reports `ClaimUsersUnknown` with the error and waits rather than starting the pod.
 
 A claim labelled for another Singleton cannot be relabelled for this one in one step: the admission policy denies it. Remove the label once the other Singleton no longer uses the claim, then add the new one; this Singleton still waits until no other pod uses the claim.
-
-## Migrating from `spec.storage`
-
-Earlier versions declared storage with `spec.storage`. That field has been removed. A Singleton that still uses it keeps working: the operator reads it as the equivalent `volumeClaims`, `volumeMounts` and retention policy, and publishes a `StorageFieldRemoved` warning event (once per change of the Singleton, per operator start). Its pod is recreated once when you upgrade the operator, because the translated template differs from what the old version built.
-
-Each `spec.storage` entry maps to the new fields like this:
-
-| `spec.storage[]` | Replacement |
-|---|---|
-| `name` | `volumeClaims[].metadata.name`. Keep the same name: the claim is still `<singleton>-<name>`, so the pod keeps its data. |
-| `size` | `volumeClaims[].spec.resources.requests.storage` |
-| `storageClassName` | `volumeClaims[].spec.storageClassName`, unchanged |
-| `mountPath` | A `volumeMounts` entry (`name: <name>`, `mountPath: <mountPath>`) in every container that needs the volume. The old version mounted it into every container and init container. |
-| `retainOnDelete` | `persistentVolumeClaimRetentionPolicy.whenDeleted`, which now applies to all claims of the Singleton. Use `Delete` only if every entry said `retainOnDelete: false`; otherwise `Retain` (what the operator assumes until you migrate). |
-
-For example:
-
-```yaml
-# Before
-spec:
-  storage:
-    - name: data
-      size: 2Gi
-      mountPath: /app/data
-      retainOnDelete: true
-  template:
-    spec:
-      containers:
-        - name: app
-          image: louislam/uptime-kuma:1
-
-# After
-spec:
-  volumeClaims:
-    - metadata:
-        name: data
-      spec:
-        resources:
-          requests:
-            storage: 2Gi
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: Retain
-  template:
-    spec:
-      containers:
-        - name: app
-          image: louislam/uptime-kuma:1
-          volumeMounts:
-            - name: data
-              mountPath: /app/data
-```
-
-Make the whole change in one update: remove `spec.storage` and add its replacements together. The admission policy rejects any other change to the spec of a Singleton that still sets `spec.storage`. Migrating can recreate the pod once more, for example when you mount the volume only into the containers that need it.
 
 ## Next
 

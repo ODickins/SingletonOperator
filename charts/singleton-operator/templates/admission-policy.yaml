@@ -1,10 +1,12 @@
 {{- if .Values.admissionPolicy.enabled }}
-{{- $fullname := include "singleton-operator.fullname" . }}
+{{- $clusterName := include "singleton-operator.clusterName" . }}
+# Cluster-scoped, so one fixed name for every release: a second install collides with the first
+# instead of adding a second pod policy that exempts only its own operator (see _helpers.tpl).
 # Singletons: the operator owns pod restarts, so the pod must never run to completion.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: {{ $fullname }}-singleton-spec
+  name: {{ $clusterName }}-singleton-spec
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
 spec:
@@ -16,7 +18,7 @@ spec:
         operations: ["CREATE", "UPDATE"]
         resources: ["singletons"]
   # Only creates and spec changes are checked. Metadata-only updates (labels, finalizer removal by
-  # the garbage collector) must keep working for Singletons created before the policy existed.
+  # the garbage collector) must keep working for Singletons created while the policy was off.
   matchConditions:
     - name: create-or-spec-change
       expression: "request.operation == 'CREATE' || oldObject == null || object.spec != oldObject.spec"
@@ -30,33 +32,30 @@ spec:
     - expression: "object.metadata.name.size() <= 63"
       message: "metadata.name must be at most 63 characters: it becomes the pod name and the odickins.github.io/singleton label value."
       reason: Invalid
-    - expression: "!has(object.spec.storage) || object.spec.storage == null || object.spec.storage.size() == 0"
-      message: "spec.storage has been removed: use spec.volumeClaims (plus volumeMounts in spec.template) and spec.persistentVolumeClaimRetentionPolicy; see docs/declaring-a-singleton.md#migrating-from-specstorage."
-      reason: Invalid
-    - expression: "!has(object.spec.volumeClaims) || object.spec.volumeClaims.all(v, isQuantity(v.spec.resources.requests.storage) && quantity(v.spec.resources.requests.storage).isGreaterThan(quantity('0')))"
-      message: "every spec.volumeClaims[].spec.resources.requests.storage must be a positive Kubernetes quantity, e.g. 2Gi."
+    - expression: "!has(object.spec.storage) || object.spec.storage.all(v, isQuantity(v.size) && quantity(v.size).isGreaterThan(quantity('0')))"
+      message: "every spec.storage[].size must be a positive Kubernetes quantity, e.g. 2Gi."
       reason: Invalid
     - expression: >-
-        !has(object.spec.volumeClaims) ||
-        object.spec.volumeClaims.all(a, object.spec.volumeClaims.exists_one(b,
-          (has(b.claimName) && b.claimName != null ? b.claimName : object.metadata.name + '-' + b.metadata.name) ==
-          (has(a.claimName) && a.claimName != null ? a.claimName : object.metadata.name + '-' + a.metadata.name)))
-      message: "two spec.volumeClaims entries resolve to the same claim name (claimName, or <singleton>-<metadata.name>): give each its own claim."
+        !has(object.spec.storage) ||
+        object.spec.storage.all(a, object.spec.storage.exists_one(b,
+          (has(b.claimName) && b.claimName != null ? b.claimName : object.metadata.name + '-' + b.name) ==
+          (has(a.claimName) && a.claimName != null ? a.claimName : object.metadata.name + '-' + a.name)))
+      message: "two spec.storage entries resolve to the same claim name (claimName, or <singleton>-<name>): give each its own claim."
       reason: Invalid
     - expression: >-
-        !has(object.spec.volumeClaims) || !has(object.spec.template.spec) || !has(object.spec.template.spec.volumes) ||
-        object.spec.volumeClaims.all(s, !object.spec.template.spec.volumes.exists(v, v.name == s.metadata.name))
-      message: "a spec.volumeClaims[].metadata.name must not match a volume in spec.template.spec.volumes: the operator adds that volume itself."
+        !has(object.spec.storage) || !has(object.spec.template.spec) || !has(object.spec.template.spec.volumes) ||
+        object.spec.storage.all(s, !object.spec.template.spec.volumes.exists(v, v.name == s.name))
+      message: "a spec.storage[].name must not match a volume in spec.template.spec.volumes: the operator adds that volume itself."
       reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: {{ $fullname }}-singleton-spec
+  name: {{ $clusterName }}-singleton-spec
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
 spec:
-  policyName: {{ $fullname }}-singleton-spec
+  policyName: {{ $clusterName }}-singleton-spec
   validationActions: ["Deny"]
 ---
 # Pods: only the operator may make a pod look like a Singleton's pod. For anyone else:
@@ -74,7 +73,7 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: {{ $fullname }}-singleton-pods
+  name: {{ $clusterName }}-singleton-pods
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
 spec:
@@ -154,11 +153,11 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: {{ $fullname }}-singleton-pods
+  name: {{ $clusterName }}-singleton-pods
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
 spec:
-  policyName: {{ $fullname }}-singleton-pods
+  policyName: {{ $clusterName }}-singleton-pods
   validationActions: ["Deny"]
 ---
 # Claims: the odickins.github.io/singleton label names the one Singleton allowed to mount a claim.
@@ -170,7 +169,7 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: {{ $fullname }}-singleton-claims
+  name: {{ $clusterName }}-singleton-claims
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
 spec:
@@ -204,10 +203,10 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: {{ $fullname }}-singleton-claims
+  name: {{ $clusterName }}-singleton-claims
   labels:
     {{- include "singleton-operator.labels" . | nindent 4 }}
 spec:
-  policyName: {{ $fullname }}-singleton-claims
+  policyName: {{ $clusterName }}-singleton-claims
   validationActions: ["Deny"]
 {{- end }}
