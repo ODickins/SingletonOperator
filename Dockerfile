@@ -19,7 +19,7 @@
 # resolves through it); the tag is kept for readers and for Dependabot, which updates both.
 ARG VARIANT=chiseled
 
-FROM mcr.microsoft.com/dotnet/sdk:11.0-resolute-aot@sha256:dcff5b9a2df3503e29e1c906b9ae75644083efc2d4ee723070320a59c7d153f9 AS sdk-chiseled
+FROM mcr.microsoft.com/dotnet/sdk:11.0-resolute-aot@sha256:547160aa4fcc8db1102b1e06d5765411a8b17ebc889db25da513428ad74b3bb7 AS sdk-chiseled
 FROM mcr.microsoft.com/dotnet/sdk:11.0-alpine3.24-aot@sha256:1de1c702b0960cb44c0272137d2b8856ca1aff207f1b345be1f06d9cd38e650d AS sdk-alpine
 FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute-chiseled@sha256:35afbb04b2c3bef1648e794eec329de7124c1bc492fcfd3e600dbd704e5e8f90 AS runtime-chiseled
 FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-alpine@sha256:2e83f615eba9c3f3cdb95d0ea6599ac427589c9cdb1eeb79132954b2dca9a18f AS runtime-alpine
