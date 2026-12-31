@@ -26,6 +26,7 @@
     <TrimmerRootDescriptor Include="TrimmerRoots.xml" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="KubeOps.Abstractions" />
     <PackageReference Include="KubeOps.Operator" />
     <PackageReference Include="prometheus-net" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
